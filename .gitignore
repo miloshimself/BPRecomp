@@ -1,0 +1,37 @@
+# Original copyrighted game files & executables (Bring Your Own Copy — never commit)
+game/
+extracted/
+
+# Generated recompiled C/C++ code derived from the original game executable
+generated/
+recomp_out/
+
+# Internal development notes & binary analysis dumps
+docs/IMPLEMENTATION_PLAN.md
+docs/WORK_JOURNAL.md
+docs/PARITY_AUDIT.md
+docs/analysis/
+
+# Build outputs & caches
+build/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.dylib
+*.so
+*.app/
+*.metallib
+*.air
+
+# macOS / IDE clutter
+.DS_Store
+*.swp
+.vscode/
+.idea/
+*.dSYM/
+
+# Logs & temporary files
+*.log
+tmp/
+.wine*/

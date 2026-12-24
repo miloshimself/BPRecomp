@@ -1,0 +1,378 @@
+#include "memory.h"
+
+#include <sys/mman.h>
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+extern "C" {
+uint8_t* g_mem = nullptr;
+volatile uint32_t g_bp_unaligned_atomic_lock = 0;
+}
+
+namespace bp {
+
+namespace {
+
+std::mutex g_mem_mtx;
+
+struct AllocBlock {
+    uint32_t size;
+    bool free;
+};
+
+// Simple, thread-safe, coalescing free-list allocator inside [GUEST_HEAP_BASE, GUEST_HEAP_END)
+// backed by on-demand mprotect(PROT_READ|PROT_WRITE) pages inside g_mem.
+std::map<uint32_t, AllocBlock> g_heap_blocks;
+std::map<uint32_t, uint32_t> g_free_blocks; // addr -> size (free blocks only, avoids O(N) live-block scan!)
+uint32_t g_heap_bump = GUEST_HEAP_BASE;
+uint32_t g_com_bump = GUEST_COM_ARENA_BASE;
+uint32_t g_stack_next_slot = 0;
+std::vector<uint32_t> g_free_teb_slots;
+std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> g_teb_alloc_info; // teb_va -> (slot, heap_stack_base_or_0)
+std::unordered_map<uint32_t, uint32_t> g_valloc_regions; // base -> size
+
+constexpr uint32_t PAGE_SZ = 0x10000u; // 64 KiB granularity (matches Windows VirtualAlloc)
+
+uint32_t align_up(uint32_t v, uint32_t a) {
+    return (v + a - 1u) & ~(a - 1u);
+}
+
+bool ensure_rw(uint32_t va, uint32_t size) {
+    if (!g_mem || size == 0) return false;
+    uint64_t p0 = va & ~0x3FFFu; // 16 KiB Apple Silicon host page alignment
+    uint64_t p1 = ((uint64_t)va + size + 0x3FFFu) & ~0x3FFFu;
+    if (p1 > 0x100000000ULL) return false;
+    return mprotect(g_mem + p0, static_cast<size_t>(p1 - p0), PROT_READ | PROT_WRITE) == 0;
+}
+
+uint16_t rd16(const std::vector<uint8_t>& b, size_t o) {
+    return static_cast<uint16_t>(b[o] | (b[o + 1] << 8));
+}
+uint32_t rd32(const std::vector<uint8_t>& b, size_t o) {
+    return static_cast<uint32_t>(b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24));
+}
+
+}  // namespace
+
+GuestMemory& GuestMemory::instance() {
+    static GuestMemory inst;
+    return inst;
+}
+
+bool GuestMemory::init() {
+    if (g_mem != nullptr) return true;
+    // Reserve full 4 GiB 32-bit virtual address space as PROT_NONE (zero physical RAM until touched)
+    void* p = mmap(nullptr, 0x100000000ULL, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) {
+        std::cerr << "GuestMemory: failed to reserve 4 GiB guest arena\n";
+        return false;
+    }
+    g_mem = static_cast<uint8_t*>(p);
+
+    // Commit low scratch & COM arena
+    commit_range(GUEST_LOW_SCRATCH_BASE, 0x00100000u);
+    commit_range(GUEST_COM_ARENA_BASE, GUEST_COM_ARENA_END - GUEST_COM_ARENA_BASE);
+    return true;
+}
+
+bool GuestMemory::commit_range(uint32_t va, uint32_t size) {
+    return ensure_rw(va, size);
+}
+
+bool GuestMemory::load_pe_image(const std::string& exe_path) {
+    std::ifstream f(exe_path, std::ios::binary);
+    if (!f) {
+        std::cerr << "GuestMemory: cannot open PE image " << exe_path << "\n";
+        return false;
+    }
+    std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (raw.size() < 0x200 || raw[0] != 'M' || raw[1] != 'Z') {
+        std::cerr << "GuestMemory: invalid PE file\n";
+        return false;
+    }
+
+    uint32_t pe_off = rd32(raw, 0x3C);
+    uint16_t nsect = rd16(raw, pe_off + 6);
+    uint16_t opt_sz = rd16(raw, pe_off + 20);
+    uint32_t opt = pe_off + 24;
+    image_base_ = rd32(raw, opt + 28);
+    size_of_image_ = rd32(raw, opt + 56);
+    uint32_t size_of_headers = rd32(raw, opt + 60);
+    rsrc_va_ = image_base_ + rd32(raw, opt + 96 + 2 * 8);
+    rsrc_size_ = rd32(raw, opt + 96 + 2 * 8 + 4);
+
+    if (!commit_range(image_base_, align_up(size_of_image_, 0x10000u))) {
+        std::cerr << "GuestMemory: failed to commit PE image range\n";
+        return false;
+    }
+    std::memset(g_mem + image_base_, 0, size_of_image_);
+    std::memcpy(g_mem + image_base_, raw.data(), std::min<size_t>(size_of_headers, raw.size()));
+
+    uint32_t sect_off = opt + opt_sz;
+    for (uint16_t i = 0; i < nsect; ++i) {
+        uint32_t s = sect_off + i * 40;
+        uint32_t rva = rd32(raw, s + 12);
+        uint32_t rsz = rd32(raw, s + 16);
+        uint32_t roff = rd32(raw, s + 20);
+        if (rsz > 0 && roff < raw.size() && rva < size_of_image_) {
+            size_t copy_len = std::min<size_t>({rsz, raw.size() - roff, size_of_image_ - rva});
+            std::memcpy(g_mem + image_base_ + rva, raw.data() + roff, copy_len);
+        }
+    }
+    return true;
+}
+
+uint32_t GuestMemory::virtual_alloc(uint32_t preferred_addr, uint32_t size, uint32_t /*alloc_type*/, uint32_t /*protect*/) {
+    std::lock_guard<std::mutex> lk(g_mem_mtx);
+    if (size == 0) size = PAGE_SZ;
+    uint32_t alloc_sz = align_up(size, PAGE_SZ);
+
+    // If caller commits inside an already-reserved range, just make it RW and return preferred_addr
+    if (preferred_addr != 0 && preferred_addr >= GUEST_HEAP_BASE && preferred_addr + alloc_sz <= GUEST_HEAP_END) {
+        if (ensure_rw(preferred_addr, alloc_sz)) {
+            return preferred_addr;
+        }
+    }
+
+    if (g_heap_bump + alloc_sz > GUEST_HEAP_END) {
+        // Fallback: search freed virtual regions or heap blocks
+        for (auto it = g_heap_blocks.begin(); it != g_heap_blocks.end(); ++it) {
+            if (it->second.free && it->second.size >= alloc_sz && (it->first & (PAGE_SZ - 1u)) == 0) {
+                it->second.free = false;
+                ensure_rw(it->first, alloc_sz);
+                std::memset(g_mem + it->first, 0, alloc_sz);
+                g_valloc_regions[it->first] = it->second.size;
+                return it->first;
+            }
+        }
+        std::cerr << "GuestMemory: VirtualAlloc OOM (" << alloc_sz << " bytes)\n";
+        return 0;
+    }
+
+    uint32_t base = align_up(g_heap_bump, PAGE_SZ);
+    if (base + alloc_sz > GUEST_HEAP_END) return 0;
+    if (!ensure_rw(base, alloc_sz)) return 0;
+    std::memset(g_mem + base, 0, alloc_sz);
+    g_heap_bump = base + alloc_sz;
+    g_valloc_regions[base] = alloc_sz;
+    return base;
+}
+
+bool GuestMemory::virtual_free(uint32_t addr, uint32_t /*size*/, uint32_t free_type) {
+    std::lock_guard<std::mutex> lk(g_mem_mtx);
+    if (free_type & 0x8000u) { // MEM_RELEASE
+        auto it = g_valloc_regions.find(addr);
+        if (it != g_valloc_regions.end()) {
+            g_heap_blocks[addr] = AllocBlock{it->second, true};
+            g_free_blocks[addr] = it->second;
+            g_valloc_regions.erase(it);
+        }
+    }
+    return true;
+}
+
+uint32_t GuestMemory::virtual_query(uint32_t addr, uint32_t& out_base, uint32_t& out_size) {
+    std::lock_guard<std::mutex> lk(g_mem_mtx);
+    if (addr >= image_base_ && addr < image_base_ + size_of_image_) {
+        out_base = image_base_;
+        out_size = size_of_image_;
+        return 0x1000u; // MEM_COMMIT
+    }
+    for (const auto& [base, sz] : g_valloc_regions) {
+        if (addr >= base && addr < base + sz) {
+            out_base = base;
+            out_size = sz;
+            return 0x1000u;
+        }
+    }
+    out_base = addr & ~0xFFFu;
+    out_size = 0x10000u;
+    return 0x1000u;
+}
+
+uint32_t GuestMemory::heap_alloc(uint32_t size, bool zero_init) {
+    std::lock_guard<std::mutex> lk(g_mem_mtx);
+    uint32_t req = align_up(std::max<uint32_t>(size, 16u), 16u);
+
+    // First-fit over free blocks only (never walks live allocations!)
+    for (auto fit = g_free_blocks.begin(); fit != g_free_blocks.end(); ++fit) {
+        if (fit->second >= req) {
+            uint32_t addr = fit->first;
+            uint32_t total = fit->second;
+            g_free_blocks.erase(fit);
+            auto hit = g_heap_blocks.find(addr);
+            if (hit != g_heap_blocks.end()) {
+                uint32_t rem = total - req;
+                hit->second.free = false;
+                if (rem >= 32u) {
+                    hit->second.size = req;
+                    g_heap_blocks[addr + req] = AllocBlock{rem, true};
+                    g_free_blocks[addr + req] = rem;
+                }
+            }
+            if (zero_init) std::memset(g_mem + addr, 0, req);
+            return addr;
+        }
+    }
+
+    // Carve new chunk from bump pointer
+    uint32_t base = align_up(g_heap_bump, 16u);
+    if (static_cast<uint64_t>(base) + req > GUEST_HEAP_END) {
+        std::cerr << "GuestMemory: HeapAlloc OOM (" << req << " bytes)\n";
+        return 0;
+    }
+    if (!ensure_rw(base, req)) return 0;
+    g_heap_bump = base + req;
+    g_heap_blocks[base] = AllocBlock{req, false};
+    if (zero_init) std::memset(g_mem + base, 0, req);
+    return base;
+}
+
+uint32_t GuestMemory::heap_realloc(uint32_t ptr, uint32_t new_size, bool zero_init) {
+    if (ptr == 0) return heap_alloc(new_size, zero_init);
+    uint32_t old_sz = heap_size(ptr);
+    if (old_sz >= new_size) return ptr;
+    uint32_t np = heap_alloc(new_size, zero_init);
+    if (!np) return 0; // Win32 HeapReAlloc: preserve original block on OOM!
+    if (old_sz > 0) {
+        std::memcpy(g_mem + np, g_mem + ptr, old_sz);
+    }
+    heap_free(ptr);
+    return np;
+}
+
+bool GuestMemory::heap_free(uint32_t ptr) {
+    if (ptr == 0) return true;
+    std::lock_guard<std::mutex> lk(g_mem_mtx);
+    auto it = g_heap_blocks.find(ptr);
+    if (it == g_heap_blocks.end() || it->second.free) return false;
+    it->second.free = true;
+    uint32_t merged_addr = it->first;
+    uint32_t merged_size = it->second.size;
+    // Coalesce with next block
+    auto next = std::next(it);
+    if (next != g_heap_blocks.end() && next->second.free && it->first + it->second.size == next->first) {
+        g_free_blocks.erase(next->first);
+        merged_size += next->second.size;
+        it->second.size = merged_size;
+        g_heap_blocks.erase(next);
+    }
+    // Coalesce with previous block
+    if (it != g_heap_blocks.begin()) {
+        auto prev = std::prev(it);
+        if (prev->second.free && prev->first + prev->second.size == it->first) {
+            g_free_blocks.erase(prev->first);
+            merged_addr = prev->first;
+            merged_size = prev->second.size + it->second.size;
+            prev->second.size = merged_size;
+            g_heap_blocks.erase(it);
+        }
+    }
+    g_free_blocks[merged_addr] = merged_size;
+    return true;
+}
+
+uint32_t GuestMemory::heap_size(uint32_t ptr) {
+    std::lock_guard<std::mutex> lk(g_mem_mtx);
+    auto it = g_heap_blocks.find(ptr);
+    if (it != g_heap_blocks.end() && !it->second.free) return it->second.size;
+    return 0;
+}
+
+uint32_t GuestMemory::alloc_com_mem(uint32_t size, uint32_t align) {
+    std::unique_lock<std::mutex> lk(g_mem_mtx);
+    uint32_t p = align_up(g_com_bump, align);
+    if (p + size > GUEST_COM_ARENA_END) {
+        lk.unlock();
+        return heap_alloc(size, true);
+    }
+    g_com_bump = p + size;
+    std::memset(g_mem + p, 0, size);
+    return p;
+}
+
+uint32_t GuestMemory::alloc_thread_stack_and_teb(uint32_t tid, uint32_t& out_teb_va, uint32_t stack_size) {
+    std::unique_lock<std::mutex> lk(g_mem_mtx);
+    uint32_t slot = 0;
+    if (!g_free_teb_slots.empty()) {
+        slot = g_free_teb_slots.back();
+        g_free_teb_slots.pop_back();
+    } else {
+        slot = g_stack_next_slot++;
+    }
+    uint32_t teb_va = GUEST_TEB_BASE + (slot & 0x3FFu) * GUEST_TEB_STRIDE;
+    commit_range(teb_va, GUEST_TEB_STRIDE);
+    std::memset(g_mem + teb_va, 0, GUEST_TEB_STRIDE);
+
+    uint32_t sz = align_up(std::max<uint32_t>(stack_size, 0x00100000u), PAGE_SZ);
+    uint32_t stack_base = GUEST_STACK_ARENA_BASE + slot * GUEST_STACK_SIZE;
+    uint32_t heap_stack_base = 0;
+    if (sz > GUEST_STACK_SIZE || static_cast<uint64_t>(stack_base) + sz >= GUEST_HEAP_BASE) {
+        lk.unlock();
+        stack_base = virtual_alloc(0, sz, 0x3000, 0x04);
+        heap_stack_base = stack_base;
+        lk.lock();
+    } else {
+        commit_range(stack_base, sz);
+    }
+    g_teb_alloc_info[teb_va] = {slot, heap_stack_base};
+    uint32_t stack_top = stack_base + sz - 0x1000u;
+
+    // Populate standard Windows 32-bit TEB fields
+    mem_w32(teb_va + 0x00u, 0xFFFFFFFFu); // SEH chain head (end of chain)
+    mem_w32(teb_va + 0x04u, stack_top);   // StackBase (top)
+    mem_w32(teb_va + 0x08u, stack_base);  // StackLimit (bottom)
+    mem_w32(teb_va + 0x18u, teb_va);      // Self pointer (NtCurrentTeb)
+    mem_w32(teb_va + 0x20u, 1000u);       // ProcessId
+    mem_w32(teb_va + 0x24u, tid);         // ThreadId
+    mem_w32(teb_va + 0x2Cu, teb_va + 0x800u); // ThreadLocalStoragePointer
+    mem_w32(teb_va + 0x30u, GUEST_LOW_SCRATCH_BASE); // PEB pointer
+    mem_w32(teb_va + 0x34u, 0u);          // LastErrorValue
+
+    out_teb_va = teb_va;
+    return stack_top;
+}
+
+void GuestMemory::free_thread_stack_and_teb(uint32_t teb_va) {
+    if (!teb_va) return;
+    uint32_t heap_stack = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mem_mtx);
+        auto it = g_teb_alloc_info.find(teb_va);
+        if (it == g_teb_alloc_info.end()) return;
+        uint32_t slot = it->second.first;
+        heap_stack = it->second.second;
+        g_teb_alloc_info.erase(it);
+        if (slot > 0) g_free_teb_slots.push_back(slot);
+    }
+    if (heap_stack) {
+        virtual_free(heap_stack, 0, 0x8000u);
+    }
+}
+
+uint32_t GuestMemory::alloc_cstr(const std::string& s) {
+    uint32_t p = heap_alloc(static_cast<uint32_t>(s.size() + 1), false);
+    if (p) {
+        std::memcpy(g_mem + p, s.data(), s.size());
+        g_mem[p + s.size()] = 0;
+    }
+    return p;
+}
+
+uint32_t GuestMemory::alloc_wstr(const std::u16string& s) {
+    uint32_t bytes = static_cast<uint32_t>((s.size() + 1) * 2);
+    uint32_t p = heap_alloc(bytes, false);
+    if (p) {
+        std::memcpy(g_mem + p, s.data(), s.size() * 2);
+        mem_w16(p + static_cast<uint32_t>(s.size() * 2), 0);
+    }
+    return p;
+}
+
+}  // namespace bp
