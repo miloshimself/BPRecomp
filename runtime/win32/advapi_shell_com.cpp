@@ -153,10 +153,10 @@ void register_advapi_shell_com() {
 
     // ---- ADVAPI32: Registry ----
     adv("RegOpenKeyExA", [](X86Context* c) {
-        ensure_registry();
         std::string sub = to_lower(read_guest_cstr(stack_arg(c, 1)));
         uint32_t out_va = stack_arg(c, 4);
         std::lock_guard<std::mutex> lk(g_reg_mtx);
+        ensure_registry();
         if (g_registry.count(sub)) {
             auto h = std::make_shared<WinHandle>();
             h->kind = HandleKind::RegKey;
@@ -168,10 +168,10 @@ void register_advapi_shell_com() {
         ret_stdcall(c, 5, 2); // ERROR_FILE_NOT_FOUND
     });
     adv("RegCreateKeyExA", [](X86Context* c) {
-        ensure_registry();
         std::string sub = to_lower(read_guest_cstr(stack_arg(c, 1)));
         uint32_t out_va = stack_arg(c, 7), disp_va = stack_arg(c, 8);
         std::lock_guard<std::mutex> lk(g_reg_mtx);
+        ensure_registry();
         bool existed = g_registry.count(sub) != 0;
         (void)g_registry[sub];
         auto h = std::make_shared<WinHandle>();
@@ -187,6 +187,7 @@ void register_advapi_shell_com() {
         uint32_t type_va = stack_arg(c, 3), data_va = stack_arg(c, 4), cb_va = stack_arg(c, 5);
         if (!h || h->kind != HandleKind::RegKey) { ret_stdcall(c, 6, 2); return; }
         std::lock_guard<std::mutex> lk(g_reg_mtx);
+        ensure_registry();
         auto kit = g_registry.find(h->reg_path);
         if (kit == g_registry.end()) { ret_stdcall(c, 6, 2); return; }
         auto vit = kit->second.find(val_nm);
@@ -196,7 +197,8 @@ void register_advapi_shell_com() {
         uint32_t need = static_cast<uint32_t>(val.size() + 1);
         uint32_t cap = cb_va ? mem_r32(cb_va) : 0;
         if (cb_va) mem_w32(cb_va, need);
-        if (data_va && cap >= need) {
+        if (data_va) {
+            if (cap < need) { ret_stdcall(c, 6, 234u); return; } // ERROR_MORE_DATA
             std::memcpy(g_mem + data_va, val.data(), val.size());
             g_mem[data_va + val.size()] = 0;
         }
@@ -361,11 +363,17 @@ void register_advapi_shell_com() {
 
     // ---- OLEAUT32 (Ordinals) ----
     oa("Ordinal_2", [](X86Context* c) { // SysAllocString
-        std::string s = read_guest_wstr_utf8(stack_arg(c, 0));
-        uint32_t b = GuestMemory::instance().heap_alloc(static_cast<uint32_t>(4 + (s.size() + 1) * 2), true);
-        mem_w32(b, static_cast<uint32_t>(s.size() * 2));
-        write_guest_wstr(b + 4, static_cast<uint32_t>(s.size() + 1), s);
-        ret_stdcall(c, 1, b + 4);
+        uint32_t src = stack_arg(c, 0);
+        if (!src) { ret_stdcall(c, 1, 0u); return; }
+        uint32_t len = 0;
+        while (len < 65535u && mem_r16(src + len * 2u) != 0u) ++len;
+        uint32_t byte_len = len * 2u;
+        uint32_t b = GuestMemory::instance().heap_alloc(4u + byte_len + 2u, true);
+        if (!b) { ret_stdcall(c, 1, 0u); return; }
+        mem_w32(b, byte_len);
+        if (byte_len) std::memcpy(g_mem + b + 4u, g_mem + src, byte_len);
+        mem_w16(b + 4u + byte_len, 0u);
+        ret_stdcall(c, 1, b + 4u);
     });
     oa("Ordinal_4", [](X86Context* c) { // SysAllocStringLen
         uint32_t src = stack_arg(c, 0), len = stack_arg(c, 1);

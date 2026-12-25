@@ -139,14 +139,48 @@ std::string to_lower_ascii(std::string s) {
     return s;
 }
 
-// Allocate a Windows BSTR in guest memory (length prefix in bytes at ptr-4)
+// Allocate a Windows BSTR in guest memory (length prefix in UTF-16 bytes at ptr-4)
 uint32_t alloc_guest_bstr(const std::string& utf8) {
-    uint32_t nchars = static_cast<uint32_t>(utf8.size());
-    uint32_t byte_len = nchars * 2u;
+    std::vector<uint16_t> u16;
+    u16.reserve(utf8.size());
+    size_t i = 0;
+    while (i < utf8.size()) {
+        uint8_t c = static_cast<uint8_t>(utf8[i]);
+        uint32_t cp = 0;
+        if (c < 0x80u) {
+            cp = c;
+            i += 1;
+        } else if ((c & 0xE0u) == 0xC0u && i + 1 < utf8.size()) {
+            cp = ((c & 0x1Fu) << 6) | (static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu);
+            i += 2;
+        } else if ((c & 0xF0u) == 0xE0u && i + 2 < utf8.size()) {
+            cp = ((c & 0x0Fu) << 12) | ((static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<uint8_t>(utf8[i + 2]) & 0x3Fu);
+            i += 3;
+        } else if ((c & 0xF8u) == 0xF0u && i + 3 < utf8.size()) {
+            cp = ((c & 0x07u) << 18) | ((static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<uint8_t>(utf8[i + 2]) & 0x3Fu) << 6) | (static_cast<uint8_t>(utf8[i + 3]) & 0x3Fu);
+            i += 4;
+        } else {
+            cp = '?';
+            i += 1;
+        }
+        if (cp <= 0xFFFFu) {
+            u16.push_back(static_cast<uint16_t>(cp));
+        } else {
+            cp -= 0x10000u;
+            u16.push_back(static_cast<uint16_t>(0xD800u + (cp >> 10)));
+            u16.push_back(static_cast<uint16_t>(0xDC00u + (cp & 0x3FFu)));
+        }
+    }
+    uint32_t byte_len = static_cast<uint32_t>(u16.size() * 2u);
     uint32_t base = GuestMemory::instance().heap_alloc(4u + byte_len + 2u, true);
     if (!base) return 0;
     mem_w32(base, byte_len);
-    write_guest_wstr(base + 4u, nchars + 1u, utf8);
+    for (size_t k = 0; k < u16.size(); ++k) {
+        mem_w16(base + 4u + static_cast<uint32_t>(k * 2u), u16[k]);
+    }
+    mem_w16(base + 4u + byte_len, 0u);
     return base + 4u;
 }
 
@@ -385,6 +419,7 @@ struct AVWebcamSession : public std::enable_shared_from_this<AVWebcamSession> {
     std::string friendly_name;
     LiveCaptureState capture;
     AVCaptureSession* session = nil;
+    AVCaptureVideoDataOutput* video_output = nil;
     BPWebcamDelegate* delegate = nil;
     dispatch_queue_t queue = nullptr;
     std::mutex session_mtx;
@@ -453,6 +488,7 @@ struct AVWebcamSession : public std::enable_shared_from_this<AVWebcamSession> {
             [s addOutput:out];
             [s commitConfiguration];
 
+            video_output = out;
             session = s;
             capture.active.store(true, std::memory_order_release);
             [session startRunning];
@@ -500,16 +536,32 @@ struct AVWebcamSession : public std::enable_shared_from_this<AVWebcamSession> {
 
     void stop() {
         capture.active.store(false, std::memory_order_release);
-        std::lock_guard<std::mutex> lk(session_mtx);
-        if (session) {
-            @autoreleasepool {
-                if (session.running) {
-                    [session stopRunning];
-                    std::fprintf(stderr, "[WEBCAM] Stopped AVFoundation capture\n");
-                }
-                session = nil;
-                delegate = nil;
+        dispatch_queue_t q_to_drain = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(session_mtx);
+            if (video_output) {
+                [video_output setSampleBufferDelegate:nil queue:nil];
+                video_output = nil;
             }
+            if (delegate) {
+                delegate.state = nullptr;
+            }
+            if (session) {
+                @autoreleasepool {
+                    if (session.running) {
+                        [session stopRunning];
+                        std::fprintf(stderr, "[WEBCAM] Stopped AVFoundation capture\n");
+                    }
+                    session = nil;
+                    delegate = nil;
+                }
+            }
+            q_to_drain = queue;
+        }
+        // Drain any in-flight captureOutput:didOutputSampleBuffer: blocks before returning
+        // so `capture` can never be destroyed while a GCD callback is executing.
+        if (q_to_drain) {
+            dispatch_sync(q_to_drain, ^{});
         }
     }
 };
@@ -540,6 +592,7 @@ struct SourceFilterState {
 };
 
 struct GraphState {
+    std::mutex delivery_mtx; // Serializes DoRenderSample delivery against Stop/StopWhenReady/teardown
     std::shared_ptr<SourceFilterState> src_filter;
     uint32_t src_filter_va = 0;
     uint32_t renderer_ibase_va = 0; // Burnout's CBaseVideoRenderer IBaseFilter* (base + 0x0C)
@@ -643,12 +696,17 @@ void com_release(X86Context* c) {
     }
     if (doomed) {
         if (doomed->kind == ComKind::GraphBuilder && doomed->graph_state) {
-            if (doomed->graph_state->av_session) {
-                doomed->graph_state->av_session->stop();
-            }
-            uint32_t sample_va = doomed->graph_state->media_sample_va;
-            if (sample_va) {
+            std::shared_ptr<AVWebcamSession> sess;
+            uint32_t sample_va = 0;
+            {
+                std::lock_guard<std::mutex> dlk(doomed->graph_state->delivery_mtx);
+                doomed->graph_state->running = false;
+                sess = doomed->graph_state->av_session;
+                sample_va = doomed->graph_state->media_sample_va;
                 doomed->graph_state->media_sample_va = 0;
+            }
+            if (sess) sess->stop();
+            if (sample_va) {
                 {
                     std::lock_guard<std::mutex> lk(g_com_mtx);
                     g_com_objs.erase(sample_va);
@@ -1037,28 +1095,38 @@ void init_vtables() {
         auto obj = find_com(stack_arg(c, 0));
         if (!obj || !obj->graph_state) { ret_stdcall(c, 1, kE_FAIL); return; }
         auto& gs = *obj->graph_state;
-        if (!gs.av_session) {
-            gs.av_session = std::make_shared<AVWebcamSession>();
-            if (gs.src_filter) {
-                gs.av_session->device_uid = gs.src_filter->camera.unique_id;
-                gs.av_session->friendly_name = gs.src_filter->camera.friendly_name;
-                gs.av_session->capture.width = gs.src_filter->width;
-                gs.av_session->capture.height = gs.src_filter->height;
+        std::shared_ptr<AVWebcamSession> sess;
+        {
+            std::lock_guard<std::mutex> dlk(gs.delivery_mtx);
+            if (!gs.av_session) {
+                gs.av_session = std::make_shared<AVWebcamSession>();
+                if (gs.src_filter) {
+                    gs.av_session->device_uid = gs.src_filter->camera.unique_id;
+                    gs.av_session->friendly_name = gs.src_filter->camera.friendly_name;
+                    gs.av_session->capture.width = gs.src_filter->width;
+                    gs.av_session->capture.height = gs.src_filter->height;
+                }
+                std::lock_guard<std::mutex> lk(g_com_mtx);
+                g_active_sessions.push_back(gs.av_session);
             }
-            std::lock_guard<std::mutex> lk(g_com_mtx);
-            g_active_sessions.push_back(gs.av_session);
+            gs.running = true;
+            sess = gs.av_session;
         }
-        gs.running = true;
-        gs.av_session->start();
+        if (sess) sess->start();
         ret_stdcall(c, 1, kS_OK);
     }));
     auto stop_handler = [](X86Context* c) {
         auto obj = find_com(stack_arg(c, 0));
         if (obj && obj->graph_state) {
-            obj->graph_state->running = false;
-            if (obj->graph_state->av_session) {
-                obj->graph_state->av_session->stop();
+            std::shared_ptr<AVWebcamSession> sess;
+            {
+                // Waits for any in-flight DoRenderSample on PCBackgroundCameraThread to finish
+                // before Stop/StopWhenReady returns and Burnout destroys CBaseVideoRenderer!
+                std::lock_guard<std::mutex> dlk(obj->graph_state->delivery_mtx);
+                obj->graph_state->running = false;
+                sess = obj->graph_state->av_session;
             }
+            if (sess) sess->stop();
         }
         ret_stdcall(c, 1, kS_OK);
     };
@@ -1067,7 +1135,12 @@ void init_vtables() {
     mem_w32(g_vt_media_control + 0x28, d.register_com_thunk("IMediaControl::GetState", [](X86Context* c) {
         auto obj = find_com(stack_arg(c, 0));
         uint32_t pfs = stack_arg(c, 2);
-        if (pfs) mem_w32(pfs, (obj && obj->graph_state && obj->graph_state->running) ? 2u : 0u);
+        bool is_run = false;
+        if (obj && obj->graph_state) {
+            std::lock_guard<std::mutex> dlk(obj->graph_state->delivery_mtx);
+            is_run = obj->graph_state->running;
+        }
+        if (pfs) mem_w32(pfs, is_run ? 2u : 0u);
         ret_stdcall(c, 3, kS_OK);
     }));
     mem_w32(g_vt_media_control + 0x3C, d.register_com_thunk("IMediaControl::StopWhenReady", stop_handler));
@@ -1084,6 +1157,7 @@ void init_vtables() {
         auto obj = find_com(stack_arg(c, 0));
         if (obj && obj->graph_state) {
             auto& gs = *obj->graph_state;
+            std::lock_guard<std::mutex> dlk(gs.delivery_mtx);
             if (gs.running && gs.av_session && gs.renderer_ibase_va >= 0x10u && gs.media_sample_va && gs.sample_buf_va) {
                 auto& cap = gs.av_session->capture;
                 bool has_new_frame = false;

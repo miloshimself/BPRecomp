@@ -1233,11 +1233,11 @@ inline float4 hlsl_tex2Dproj(BpSampler2D sp, float4 p) {
         // True 2x2 bilinear PCF matching D3D9 NVIDIA hardware shadow maps:
         // uses nearest gather() (valid on Depth32Float_Stencil8 on Apple Silicon) + saturate(ref_z)
         float ref_z = saturate(p.z * inv_w);
-        constexpr sampler shadow_smp(coord::normalized, address::clamp_to_edge, filter::nearest);
         float2 dims = float2(float(max(sp.t.get_width(), 1u)), float(max(sp.t.get_height(), 1u)));
         float2 f = fract(uv * dims - 0.5f);
+        // Use sp.s (bound with force_nearest=true) so the game's real address mode & border color are honored!
         // Metal gather() order: w=(0,0) top-left, z=(1,0) top-right, x=(0,1) bottom-left, y=(1,1) bottom-right
-        float4 d = sp.t.gather(shadow_smp, uv);
+        float4 d = sp.t.gather(sp.s, uv);
         float4 c = float4(ref_z <= d.x ? 1.0f : 0.0f,
                           ref_z <= d.y ? 1.0f : 0.0f,
                           ref_z <= d.z ? 1.0f : 0.0f,
@@ -1285,13 +1285,13 @@ inline float3 hlsl_lerp(float3 a, float3 b, float  t) { return mix(a, b, float3(
 inline float4 hlsl_lerp(float4 a, float4 b, float4 t) { return mix(a, b, t); }
 inline float4 hlsl_lerp(float4 a, float4 b, float  t) { return mix(a, b, float4(t)); }
 
-inline float  hlsl_pow(float  a, float  b) { return pow(max(abs(a), 1e-6f), b); }
-inline float2 hlsl_pow(float2 a, float2 b) { return pow(max(abs(a), float2(1e-6f)), b); }
-inline float2 hlsl_pow(float2 a, float  b) { return pow(max(abs(a), float2(1e-6f)), float2(b)); }
-inline float3 hlsl_pow(float3 a, float3 b) { return pow(max(abs(a), float3(1e-6f)), b); }
-inline float3 hlsl_pow(float3 a, float  b) { return pow(max(abs(a), float3(1e-6f)), float3(b)); }
-inline float4 hlsl_pow(float4 a, float4 b) { return pow(max(abs(a), float4(1e-6f)), b); }
-inline float4 hlsl_pow(float4 a, float  b) { return pow(max(abs(a), float4(1e-6f)), float4(b)); }
+inline float  hlsl_pow(float  a, float  b) { return (a > 0.0f) ? pow(a, b) : 0.0f; }
+inline float2 hlsl_pow(float2 a, float2 b) { return select(float2(0.0f), pow(max(a, float2(1e-7f)), b), a > float2(0.0f)); }
+inline float2 hlsl_pow(float2 a, float  b) { return select(float2(0.0f), pow(max(a, float2(1e-7f)), float2(b)), a > float2(0.0f)); }
+inline float3 hlsl_pow(float3 a, float3 b) { return select(float3(0.0f), pow(max(a, float3(1e-7f)), b), a > float3(0.0f)); }
+inline float3 hlsl_pow(float3 a, float  b) { return select(float3(0.0f), pow(max(a, float3(1e-7f)), float3(b)), a > float3(0.0f)); }
+inline float4 hlsl_pow(float4 a, float4 b) { return select(float4(0.0f), pow(max(a, float4(1e-7f)), b), a > float4(0.0f)); }
+inline float4 hlsl_pow(float4 a, float  b) { return select(float4(0.0f), pow(max(a, float4(1e-7f)), float4(b)), a > float4(0.0f)); }
 
 inline void hlsl_clip(float  x) { if (x < 0.0f) discard_fragment(); }
 inline void hlsl_clip(float2 x) { if (any(x < 0.0f)) discard_fragment(); }
@@ -1325,7 +1325,7 @@ struct BpPsState {
     uint alpha_test_func;
     float alpha_test_ref;
     uint shadow_sampler_mask;
-    uint _pad;
+    uint point_sprite;
     float4 lod_bias[4]; // 16 per-stage D3DSAMP_MIPMAPLODBIAS values
 };
 )MSL";
@@ -1867,6 +1867,7 @@ int semantic_to_metal_attr(const std::string& sem_upper, int idx) {
     if (sem_upper == "BLENDINDICES") return 6;
     if (sem_upper == "BLENDWEIGHT") return 7;
     if (sem_upper == "TEXCOORD" && idx >= 0 && idx <= 8) return 8 + idx;
+    if (sem_upper == "PSIZE") return 17;
     return -1;
 }
 
@@ -1965,16 +1966,40 @@ TranspileResult transpile_hlsl_to_msl(
         }
     }
 
-    // Assign float4 constant registers (respecting any explicit `: register(cN)` first)
-    uint32_t next_c_reg = 0;
+    // Assign float4 constant registers in two passes so explicit `: register(cN)` never collides with auto-allocated slots
+    bool used_c_regs[256] = {};
+    for (const GlobalDecl* g : active_uniforms) {
+        if (g->explicit_reg >= 0 && g->explicit_reg_type == 'c') {
+            uint32_t reg_count = 1, rows = 1, cols = 4, pclass = 1, ptype = 3;
+            type_reflection_info(g->type, g->array_size, reg_count, rows, cols, pclass, ptype);
+            for (uint32_t r = static_cast<uint32_t>(g->explicit_reg);
+                 r < static_cast<uint32_t>(g->explicit_reg) + reg_count && r < 256u; ++r) {
+                used_c_regs[r] = true;
+            }
+        }
+    }
     std::unordered_map<std::string, uint32_t> uniform_reg;
     for (const GlobalDecl* g : active_uniforms) {
         uint32_t reg_count = 1, rows = 1, cols = 4, pclass = 1, ptype = 3;
         type_reflection_info(g->type, g->array_size, reg_count, rows, cols, pclass, ptype);
-        uint32_t reg = (g->explicit_reg >= 0 && g->explicit_reg_type == 'c')
-                           ? static_cast<uint32_t>(g->explicit_reg)
-                           : next_c_reg;
-        if (reg + reg_count > next_c_reg) next_c_reg = reg + reg_count;
+        uint32_t reg = 0;
+        if (g->explicit_reg >= 0 && g->explicit_reg_type == 'c') {
+            reg = static_cast<uint32_t>(g->explicit_reg);
+        } else {
+            // Find first contiguous run of `reg_count` free slots
+            bool found = false;
+            for (uint32_t base = 0; base + reg_count <= 256u; ++base) {
+                bool ok = true;
+                for (uint32_t k = 0; k < reg_count; ++k) {
+                    if (used_c_regs[base + k]) { ok = false; break; }
+                }
+                if (ok) { reg = base; found = true; break; }
+            }
+            if (!found) reg = 0;
+            for (uint32_t k = 0; k < reg_count && reg + k < 256u; ++k) {
+                used_c_regs[reg + k] = true;
+            }
+        }
         uniform_reg[g->name] = reg;
 
         ReflectedConstant rc;
@@ -2328,10 +2353,12 @@ TranspileResult transpile_hlsl_to_msl(
         }
         msl << "\n) {\n";
     } else {
+        bool has_tc0 = emitted_in_fields.count("_tc0") != 0;
         msl << "fragment BpPsOut ps_main(\n";
         if (has_stage_in) msl << "    BpPsIn _in [[stage_in]],\n";
         if (has_vpos) msl << "    float4 _frag_pos [[position]],\n";
         if (has_vface) msl << "    bool _is_front [[front_facing]],\n";
+        if (has_tc0) msl << "    float2 _pt_coord [[point_coord]],\n";
         msl << "    constant float4* _c [[buffer(0)]],\n";
         msl << "    constant BpPsState& _ps_state [[buffer(1)]]";
         for (const GlobalDecl* g : active_samplers) {
@@ -2398,7 +2425,10 @@ TranspileResult transpile_hlsl_to_msl(
             } else {
                 std::string attr; bool is_pos = false;
                 std::string fname = semantic_to_varying_field(it.semantic, attr, is_pos);
-                msl << "    " << it.var_expr << " = " << emit_unpack_from_float4(it.type, "_in." + fname) << ";\n";
+                std::string src_expr = (fname == "_tc0")
+                    ? "(_ps_state.point_sprite != 0u ? float4(_pt_coord, 0.0f, 1.0f) : _in._tc0)"
+                    : ("_in." + fname);
+                msl << "    " << it.var_expr << " = " << emit_unpack_from_float4(it.type, src_expr) << ";\n";
             }
         }
     }
@@ -2440,8 +2470,8 @@ TranspileResult transpile_hlsl_to_msl(
         }
         if (res.color_output_mask & 1u) {
             msl << R"MSL(    if (_ps_state.alpha_test_func != 0u) {
-        float _a = _out._color0.a;
-        float _r = _ps_state.alpha_test_ref;
+        int _a = int(saturate(_out._color0.a) * 255.0f + 0.5f);
+        int _r = int(saturate(_ps_state.alpha_test_ref) * 255.0f + 0.5f);
         bool _ok = true;
         switch (_ps_state.alpha_test_func) {
             case 1u: _ok = false; break;

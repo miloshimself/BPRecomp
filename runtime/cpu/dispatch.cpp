@@ -43,23 +43,41 @@ struct ThunkRecord {
     ThunkHandler handler = nullptr;
 };
 
+constexpr uint32_t kMaxComThunks = 4096u;
+constexpr uint32_t kMaxDynThunks = 2048u;
+
 std::mutex g_thunk_mtx;
 std::unordered_map<std::string, ThunkHandler> g_import_handlers;
 std::unordered_map<std::string, BpFunc> g_import_raw_handlers;
 std::vector<ThunkRecord> g_iat_thunks;
-std::vector<ThunkRecord> g_com_thunks;
-std::vector<ThunkRecord> g_dyn_thunks;
+ThunkRecord g_com_thunks[kMaxComThunks];
+std::atomic<uint32_t> g_com_thunk_count{0};
+ThunkRecord g_dyn_thunks[kMaxDynThunks];
+std::atomic<uint32_t> g_dyn_thunk_count{0};
 std::unordered_map<std::string, uint32_t> g_dyn_cache;
 std::mutex g_dyn_func_mtx;
 std::unordered_map<uint32_t, BpFunc> g_dyn_funcs;
 
-// Lock-free 256-entry direct-mapped cache for hot relocated AEMS audio DSP functions
+// Lock-free seqlocked 256-entry direct-mapped cache for hot relocated AEMS audio DSP functions
 constexpr uint32_t kDynCacheMask = 255u;
 struct DynCacheEntry {
+    std::atomic<uint64_t> seq{0};
     std::atomic<uint32_t> va{0};
     std::atomic<BpFunc> fn{nullptr};
 };
 DynCacheEntry g_dyn_cache_fast[256];
+
+static inline void dyn_cache_publish(uint32_t va, BpFunc fn) {
+    uint32_t slot = ((va >> 4) ^ (va >> 12)) & kDynCacheMask;
+    auto& e = g_dyn_cache_fast[slot];
+    // Serialize writers via g_dyn_func_mtx or atomic odd-increment; callers hold g_dyn_func_mtx.
+    uint64_t s = e.seq.load(std::memory_order_relaxed);
+    e.seq.store(s + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    e.va.store(va, std::memory_order_relaxed);
+    e.fn.store(fn, std::memory_order_relaxed);
+    e.seq.store(s + 2u, std::memory_order_release);
+}
 
 bool g_audit_enabled = false;
 
@@ -158,15 +176,25 @@ void Dispatch::init() {
 
 uint32_t Dispatch::register_com_thunk_fn(const std::string& name, ThunkHandler handler) {
     std::lock_guard<std::mutex> lk(g_thunk_mtx);
-    uint32_t idx = static_cast<uint32_t>(g_com_thunks.size());
-    g_com_thunks.push_back(ThunkRecord{name, nullptr, std::move(handler)});
+    uint32_t idx = g_com_thunk_count.load(std::memory_order_relaxed);
+    if (idx >= kMaxComThunks) {
+        std::fprintf(stderr, "[FATAL] COM thunk table overflow (%u)\n", idx);
+        return 0;
+    }
+    g_com_thunks[idx] = ThunkRecord{name, nullptr, std::move(handler)};
+    g_com_thunk_count.store(idx + 1u, std::memory_order_release);
     return THUNK_COM_BASE + idx;
 }
 
 uint32_t Dispatch::register_com_thunk_raw(const std::string& name, BpFunc raw_fn) {
     std::lock_guard<std::mutex> lk(g_thunk_mtx);
-    uint32_t idx = static_cast<uint32_t>(g_com_thunks.size());
-    g_com_thunks.push_back(ThunkRecord{name, raw_fn, nullptr});
+    uint32_t idx = g_com_thunk_count.load(std::memory_order_relaxed);
+    if (idx >= kMaxComThunks) {
+        std::fprintf(stderr, "[FATAL] COM thunk table overflow (%u)\n", idx);
+        return 0;
+    }
+    g_com_thunks[idx] = ThunkRecord{name, raw_fn, nullptr};
+    g_com_thunk_count.store(idx + 1u, std::memory_order_release);
     return THUNK_COM_BASE + idx;
 }
 
@@ -177,16 +205,20 @@ uint32_t Dispatch::get_or_create_proc_thunk(const std::string& dll, const std::s
     if (cit != g_dyn_cache.end()) return cit->second;
     auto rit = g_import_raw_handlers.find(key);
     if (rit != g_import_raw_handlers.end()) {
-        uint32_t idx = static_cast<uint32_t>(g_dyn_thunks.size());
-        g_dyn_thunks.push_back(ThunkRecord{dll + "!" + func, rit->second, nullptr});
+        uint32_t idx = g_dyn_thunk_count.load(std::memory_order_relaxed);
+        if (idx >= kMaxDynThunks) return 0;
+        g_dyn_thunks[idx] = ThunkRecord{dll + "!" + func, rit->second, nullptr};
+        g_dyn_thunk_count.store(idx + 1u, std::memory_order_release);
         uint32_t va = THUNK_DYN_BASE + idx;
         g_dyn_cache[key] = va;
         return va;
     }
     auto hit = g_import_handlers.find(key);
     if (hit == g_import_handlers.end()) return 0; // Not found -> GetProcAddress returns NULL
-    uint32_t idx = static_cast<uint32_t>(g_dyn_thunks.size());
-    g_dyn_thunks.push_back(ThunkRecord{dll + "!" + func, nullptr, hit->second});
+    uint32_t idx = g_dyn_thunk_count.load(std::memory_order_relaxed);
+    if (idx >= kMaxDynThunks) return 0;
+    g_dyn_thunks[idx] = ThunkRecord{dll + "!" + func, nullptr, hit->second};
+    g_dyn_thunk_count.store(idx + 1u, std::memory_order_release);
     uint32_t va = THUNK_DYN_BASE + idx;
     g_dyn_cache[key] = va;
     return va;
@@ -203,13 +235,9 @@ uint32_t Dispatch::create_com_vtable(const std::vector<uint32_t>& method_thunks)
 
 void Dispatch::register_dynamic_func(uint32_t va, BpFunc fn) {
     if (!fn) return;
-    {
-        std::lock_guard<std::mutex> lk(g_dyn_func_mtx);
-        g_dyn_funcs[va] = fn;
-    }
-    uint32_t slot = ((va >> 4) ^ (va >> 12)) & kDynCacheMask;
-    g_dyn_cache_fast[slot].fn.store(fn, std::memory_order_relaxed);
-    g_dyn_cache_fast[slot].va.store(va, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(g_dyn_func_mtx);
+    g_dyn_funcs[va] = fn;
+    dyn_cache_publish(va, fn);
 }
 
 BpFunc Dispatch::lookup_func(uint32_t va) const {
@@ -238,7 +266,7 @@ static inline void dispatch_call_fast(X86Context* ctx, uint32_t va) {
 
     // 2. Synthetic COM vtable method thunk (second hottest path: D3D9 render loop)
     uint32_t com_idx = va - THUNK_COM_BASE;
-    if (__builtin_expect(com_idx < g_com_thunks.size(), 1)) {
+    if (__builtin_expect(com_idx < g_com_thunk_count.load(std::memory_order_acquire), 1)) {
         const auto& rec = g_com_thunks[com_idx];
         if (__builtin_expect(g_audit_enabled, 0)) {
             audit_log_once("COM", rec.name, mem_r32(ctx->esp));
@@ -272,7 +300,7 @@ static inline void dispatch_call_fast(X86Context* ctx, uint32_t va) {
 
     // 4. Dynamic GetProcAddress thunk
     uint32_t dyn_idx = va - THUNK_DYN_BASE;
-    if (dyn_idx < g_dyn_thunks.size()) {
+    if (dyn_idx < g_dyn_thunk_count.load(std::memory_order_acquire)) {
         const auto& rec = g_dyn_thunks[dyn_idx];
         if (__builtin_expect(g_audit_enabled, 0)) {
             audit_log_once("DYN", rec.name, mem_r32(ctx->esp));
@@ -290,9 +318,13 @@ static inline void dispatch_call_fast(X86Context* ctx, uint32_t va) {
     // 5. Statically recompiled relocated code modules (e.g. AEMS audio DSP banks)
     {
         uint32_t slot = ((va >> 4) ^ (va >> 12)) & kDynCacheMask;
-        if (g_dyn_cache_fast[slot].va.load(std::memory_order_acquire) == va) {
-            BpFunc dyn_fn = g_dyn_cache_fast[slot].fn.load(std::memory_order_relaxed);
-            if (dyn_fn) {
+        auto& e = g_dyn_cache_fast[slot];
+        uint64_t s1 = e.seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) == 0u) {
+            uint32_t cva = e.va.load(std::memory_order_relaxed);
+            BpFunc dyn_fn = e.fn.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (e.seq.load(std::memory_order_relaxed) == s1 && cva == va && dyn_fn) {
                 dyn_fn(ctx);
                 return;
             }
@@ -301,11 +333,12 @@ static inline void dispatch_call_fast(X86Context* ctx, uint32_t va) {
         {
             std::lock_guard<std::mutex> lk(g_dyn_func_mtx);
             auto it = g_dyn_funcs.find(va);
-            if (it != g_dyn_funcs.end()) dyn_fn = it->second;
+            if (it != g_dyn_funcs.end()) {
+                dyn_fn = it->second;
+                dyn_cache_publish(va, dyn_fn);
+            }
         }
         if (dyn_fn) {
-            g_dyn_cache_fast[slot].fn.store(dyn_fn, std::memory_order_relaxed);
-            g_dyn_cache_fast[slot].va.store(va, std::memory_order_release);
             dyn_fn(ctx);
             return;
         }

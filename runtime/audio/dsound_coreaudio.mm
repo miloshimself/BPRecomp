@@ -47,6 +47,8 @@ struct DSoundBufferObj {
     std::atomic<bool> playing{false};
     std::atomic<bool> looping{false};
     std::atomic<double> play_frame{0.0}; // fractional frame position inside ring
+    std::atomic<uint64_t> play_gen{0};   // bumped on Play() to prevent stale stop writes
+    std::atomic<uint64_t> pos_gen{0};    // bumped on SetCurrentPosition() to prevent clobber
     std::atomic<int32_t> volume_mb{0};   // millibels (-10000..0)
     std::atomic<int32_t> pan_mb{0};      // millibels (-10000..10000)
     std::atomic<uint32_t> freq{48000};
@@ -88,6 +90,7 @@ struct DSoundBufferObj {
 
 struct CoreAudioDSound {
     std::mutex mtx;
+    std::mutex list_mtx; // Protects active_list only (never held by Lock/Play/GetCurrentPosition!)
     uint32_t vt_ds8 = 0;
     uint32_t vt_buf = 0;
     uint32_t ds8_va = 0;
@@ -95,7 +98,7 @@ struct CoreAudioDSound {
     uint32_t speaker_config = 2; // DSSPEAKER_STEREO
 
     std::unordered_map<uint32_t, std::shared_ptr<DSoundBufferObj>> buffers;
-    // Snapshot list accessed by real-time CoreAudio render callback under try_lock
+    // Snapshot list accessed by real-time CoreAudio render callback under list_mtx (zero RT allocs/dropouts)
     std::vector<std::shared_ptr<DSoundBufferObj>> active_list;
 
     AudioComponentInstance audio_unit = nullptr;
@@ -122,12 +125,13 @@ struct CoreAudioDSound {
         if (!out) return noErr;
         std::memset(out, 0, inNumberFrames * 2u * sizeof(float));
 
-        if (!self->mtx.try_lock()) return noErr;
-        auto list = self->active_list;
-        self->mtx.unlock();
+        // Lock list_mtx directly: it is ONLY ever taken on buffer create/destroy (never during
+        // GetCurrentPosition/Lock/Play/SetVolume), eliminating try_lock() silence dropouts and
+        // avoiding any std::vector allocation or shared_ptr destruction on the RT audio thread.
+        std::lock_guard<std::mutex> llk(self->list_mtx);
 
-        for (const auto& b : list) {
-            if (!b || b->is_primary || !b->playing.load(std::memory_order_relaxed)) continue;
+        for (const auto& b : self->active_list) {
+            if (!b || b->is_primary || !b->playing.load(std::memory_order_acquire)) continue;
             if (!b->guest_ring_va || b->buffer_bytes == 0 || b->block_align == 0) continue;
 
             uint32_t total_frames = b->buffer_bytes / b->block_align;
@@ -145,11 +149,14 @@ struct CoreAudioDSound {
 
             double step = static_cast<double>(b->freq.load(std::memory_order_relaxed)) / static_cast<double>(OUT_SAMPLE_RATE);
             if (step <= 0.0) step = 1.0;
+            uint64_t pg0 = b->play_gen.load(std::memory_order_acquire);
+            uint64_t cg0 = b->pos_gen.load(std::memory_order_acquire);
             double pos = b->play_frame.load(std::memory_order_relaxed);
             bool loop = b->looping.load(std::memory_order_relaxed);
             const uint8_t* ring = g_mem + b->guest_ring_va;
             uint16_t ch = b->channels;
             uint16_t bps = b->bits_per_sample;
+            bool finished_nonloop = false;
 
             for (UInt32 i = 0; i < inNumberFrames; ++i) {
                 uint32_t fi = static_cast<uint32_t>(pos);
@@ -158,7 +165,8 @@ struct CoreAudioDSound {
                         pos = std::fmod(pos, static_cast<double>(total_frames));
                         fi = static_cast<uint32_t>(pos);
                     } else {
-                        b->playing.store(false, std::memory_order_relaxed);
+                        finished_nonloop = true;
+                        pos = 0.0; // Reset to 0 so a subsequent Play() replays cleanly without SetCurrentPosition(0)
                         break;
                     }
                 }
@@ -211,7 +219,13 @@ struct CoreAudioDSound {
             if (loop && pos >= static_cast<double>(total_frames)) {
                 pos = std::fmod(pos, static_cast<double>(total_frames));
             }
-            b->play_frame.store(pos, std::memory_order_relaxed);
+            // Only update play_frame / playing if guest did not concurrently call SetCurrentPosition / Play
+            if (b->pos_gen.load(std::memory_order_acquire) == cg0) {
+                b->play_frame.store(pos, std::memory_order_relaxed);
+            }
+            if (finished_nonloop && b->play_gen.load(std::memory_order_acquire) == pg0) {
+                b->playing.store(false, std::memory_order_release);
+            }
         }
 
         // Smoothly mute master output when app loses focus (e.g., Mission Control)
@@ -285,8 +299,16 @@ struct CoreAudioDSound {
     }
 
     void rebuild_active_list() {
-        active_list.clear();
-        for (const auto& [_, b] : buffers) active_list.push_back(b);
+        std::vector<std::shared_ptr<DSoundBufferObj>> next_list;
+        next_list.reserve(buffers.size());
+        for (const auto& [_, b] : buffers) next_list.push_back(b);
+        std::vector<std::shared_ptr<DSoundBufferObj>> old_list;
+        {
+            std::lock_guard<std::mutex> llk(list_mtx);
+            old_list.swap(active_list);
+            active_list.swap(next_list);
+        }
+        // old_list is destroyed here outside list_mtx (never on the CoreAudio RT thread)
     }
 };
 
@@ -440,9 +462,14 @@ void build_dsound_vtables() {
             auto& g = g_ds(); std::lock_guard<std::mutex> lk(g.mtx);
             if (!g.buffers.count(id)) { ret_stdcall(c, 8, DSERR_INVALIDPARAM); return; }
             auto& b = g.buffers[id];
-            if (flags & 0x2u) { off = 0; bytes = b->buffer_bytes; } // DSBLOCK_ENTIREBUFFER
-            else if (flags & 0x1u) { off = b->current_play_byte(); } // DSBLOCK_FROMWRITECURSOR
             if (b->buffer_bytes == 0) { ret_stdcall(c, 8, DSERR_INVALIDPARAM); return; }
+            if (flags & 0x2u) { off = 0; bytes = b->buffer_bytes; } // DSBLOCK_ENTIREBUFFER
+            else if (flags & 0x1u) {
+                // DSBLOCK_FROMWRITECURSOR: lock starting at the safe write cursor ahead of play cursor
+                uint32_t pb = b->current_play_byte();
+                uint32_t lead = std::min<uint32_t>(2048u, b->buffer_bytes / 4u);
+                off = (pb + lead) % b->buffer_bytes;
+            }
             off %= b->buffer_bytes;
             bytes = std::min(bytes, b->buffer_bytes);
             uint32_t n1 = std::min(bytes, b->buffer_bytes - off);
@@ -459,9 +486,10 @@ void build_dsound_vtables() {
             auto& g = g_ds(); std::lock_guard<std::mutex> lk(g.mtx);
             if (g.buffers.count(id)) {
                 auto& b = g.buffers[id];
-                b->looping.store((flags & DSBPLAY_LOOPING) != 0);
+                b->looping.store((flags & DSBPLAY_LOOPING) != 0, std::memory_order_relaxed);
                 b->last_clock_ns = g.now_ns();
-                b->playing.store(true);
+                b->play_gen.fetch_add(1u, std::memory_order_release);
+                b->playing.store(true, std::memory_order_release);
             }
             ret_stdcall(c, 4, DS_OK_VAL);
         });
@@ -469,7 +497,9 @@ void build_dsound_vtables() {
             uint32_t id = mem_r32(stack_arg(c, 0) + 4), pos = stack_arg(c, 1);
             auto& g = g_ds(); std::lock_guard<std::mutex> lk(g.mtx);
             if (g.buffers.count(id) && g.buffers[id]->block_align > 0) {
-                g.buffers[id]->play_frame.store(static_cast<double>(pos / g.buffers[id]->block_align));
+                auto& b = g.buffers[id];
+                b->play_frame.store(static_cast<double>(pos / b->block_align), std::memory_order_relaxed);
+                b->pos_gen.fetch_add(1u, std::memory_order_release);
             }
             ret_stdcall(c, 2, DS_OK_VAL);
         });

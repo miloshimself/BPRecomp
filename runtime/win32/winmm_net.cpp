@@ -108,8 +108,9 @@ bool is_host_in_etc_hosts(const std::string& host_lower) {
 // ---- Overlapped WSA I/O tracking (DirtySDK UDP/RAW RX thread) ----
 struct PendingWsaOp {
     int fd = -1;
-    uint32_t bufs_va = 0;
     uint32_t buf_cnt = 0;
+    uint32_t iov_len[16]{};
+    uint32_t iov_va[16]{};
     uint32_t from_va = 0;
     uint32_t flen_va = 0;
     bool is_from = false;
@@ -139,7 +140,7 @@ void set_wsa_event_state(uint32_t ev_handle, bool signaled) {
 
 // Returns: 1 = completed with data, 0 = still EAGAIN/EWOULDBLOCK, -1 = error
 int try_complete_recv(PendingWsaOp& op, bool force_nonblock) {
-    if (op.fd < 0 || !op.bufs_va || op.buf_cnt == 0) {
+    if (op.fd < 0 || op.buf_cnt == 0) {
         op.completed = true;
         op.bytes = 0;
         op.wsa_err = 10022;
@@ -148,10 +149,8 @@ int try_complete_recv(PendingWsaOp& op, bool force_nonblock) {
     uint32_t cnt = std::min(op.buf_cnt, 16u);
     struct iovec iov[16]{};
     for (uint32_t i = 0; i < cnt; ++i) {
-        uint32_t len = mem_r32(op.bufs_va + i * 8u + 0u);
-        uint32_t ptr = mem_r32(op.bufs_va + i * 8u + 4u);
-        iov[i].iov_base = ptr ? (g_mem + ptr) : nullptr;
-        iov[i].iov_len = ptr ? len : 0u;
+        iov[i].iov_base = op.iov_va[i] ? (g_mem + op.iov_va[i]) : nullptr;
+        iov[i].iov_len  = op.iov_va[i] ? op.iov_len[i] : 0u;
     }
     struct sockaddr_in sin{};
     struct msghdr msg{};
@@ -189,8 +188,12 @@ uint32_t do_wsa_recv(int fd, uint32_t bufs_va, uint32_t buf_cnt,
                      uint32_t ov_va, bool is_from) {
     PendingWsaOp op{};
     op.fd = fd;
-    op.bufs_va = bufs_va;
-    op.buf_cnt = buf_cnt;
+    op.buf_cnt = bufs_va ? std::min(buf_cnt, 16u) : 0u;
+    // Snapshot WSABUF {len, ptr} entries now because DirtySDK allocates the WSABUF array on its local stack!
+    for (uint32_t i = 0; i < op.buf_cnt; ++i) {
+        op.iov_len[i] = mem_r32(bufs_va + i * 8u + 0u);
+        op.iov_va[i]  = mem_r32(bufs_va + i * 8u + 4u);
+    }
     op.from_va = from_va;
     op.flen_va = flen_va;
     op.is_from = is_from;

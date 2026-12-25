@@ -731,6 +731,7 @@ void register_kernel32() {
     });
     reg("ExitThread", [](X86Context* c) {
         uint32_t code = stack_arg(c, 0);
+        uint32_t fs_base = c->fs_base;
         if (g_tls_thread_handle) {
             auto h = g_tls_thread_handle;
             {
@@ -741,6 +742,11 @@ void register_kernel32() {
             }
             notify_handle_multi_waiters(*h);
             g_tls_thread_handle.reset();
+        }
+        // MSVC CRT _endthreadex exits via ExitThread, bypassing guest_thread_trampoline cleanup;
+        // release the 4 MiB guest stack and TEB slot so short-lived worker threads don't leak.
+        if (fs_base > 0x01800000u) {
+            GuestMemory::instance().free_thread_stack_and_teb(fs_base);
         }
         pthread_exit(reinterpret_cast<void*>(static_cast<uintptr_t>(code)));
     });
@@ -1231,21 +1237,15 @@ void register_kernel32() {
         ret_stdcall(c, 1, 1);
     });
     reg("GetTickCount", [](X86Context* c) {
-        static thread_local uint64_t s_last_ms = 0;
-        static thread_local uint32_t s_same_ms_streak = 0;
+        uint32_t ret_va = mem_r32(c->esp);
         uint64_t ms = now_ns() / 1000000ULL;
-        if (ms == s_last_ms) {
-            if (++s_same_ms_streak >= 8u) {
-                // Tight GetTickCount() busy-wait (e.g. AutosaveThread/LoadThread 1000ms display hold):
-                // sleep 5 ms at 0% CPU instead of burning 100% of a core.
-                usleep(5000u);
-                ms = now_ns() / 1000000ULL;
-                s_same_ms_streak = 0;
-            }
-        } else {
-            s_same_ms_streak = 0;
+        // Gate busy-wait sleep specifically to AutosaveThread (func_007E1EB0 -> 0x007E1FB6)
+        // and LoadThread (func_007E1FD0 -> 0x007E20D4) 1000ms display-hold spin loops so
+        // legitimate GetTickCount bursts (DirtySDK, EAThread) never suffer spurious 5ms stalls.
+        if (ret_va == 0x007E1FB6u || ret_va == 0x007E20D4u) {
+            usleep(5000u);
+            ms = now_ns() / 1000000ULL;
         }
-        s_last_ms = ms;
         ret_stdcall(c, 0, static_cast<uint32_t>(ms));
     });
     auto adaptive_sleep_zero = []() {

@@ -235,6 +235,7 @@ void pump_sdl_events() {
                 // to running video/gameplay (CoreAudio smoothly mutes output while unfocused,
                 // and input_sdl ignores background events).
                 g_app_focused.store(false, std::memory_order_relaxed);
+                g_mouse_wheel_accum.store(0, std::memory_order_relaxed);
                 sync_sdl_cursor_visibility();
                 break;
             case SDL_EVENT_WINDOW_MOUSE_ENTER:
@@ -339,6 +340,7 @@ void pump_sdl_events() {
                 break;
             }
             case SDL_EVENT_MOUSE_WHEEL: {
+                if (!is_app_focused()) break;
                 int32_t delta = static_cast<int32_t>(std::lround(ev.wheel.y * 120.0f));
                 if (delta != 0) {
                     g_mouse_wheel_accum.fetch_add(delta, std::memory_order_relaxed);
@@ -692,8 +694,8 @@ void register_user32_gdi() {
     // Message pump
     u("PeekMessageA", [](X86Context* c) {
         uint32_t msg_va = stack_arg(c, 0), rem = stack_arg(c, 4);
-        pump_sdl_events();
         std::lock_guard<std::mutex> lk(g_ui_mtx);
+        pump_sdl_events();
         if (g_msg_queue.empty()) { ret_stdcall(c, 5, 0); return; }
         WinMsg m = g_msg_queue.front();
         if (rem & 1u) g_msg_queue.pop_front();

@@ -656,7 +656,10 @@ void build_dinput_vtables() {
             auto& dev = it->second;
 
             if (!is_app_focused()) {
-                if ((dev->kind == DiDevKind::Gamepad || dev->kind == DiDevKind::Joystick) && cb >= 80) {
+                if (dev->kind == DiDevKind::Mouse) {
+                    dev->mouse_init = false;
+                    (void)consume_mouse_wheel_delta();
+                } else if ((dev->kind == DiDevKind::Gamepad || dev->kind == DiDevKind::Joystick) && cb >= 80) {
                     int32_t center = (dev->axis_min + dev->axis_max) / 2;
                     for (int a = 0; a < 6; ++a) mem_w32(pdata + a * 4, static_cast<uint32_t>(center));
                     for (int p = 0; p < 4; ++p) mem_w32(pdata + 32 + p * 4, 0xFFFFFFFFu);
@@ -696,7 +699,8 @@ void build_dinput_vtables() {
                 int32_t center = (dev->axis_min + dev->axis_max) / 2;
                 int32_t half = (dev->axis_max - dev->axis_min) / 2;
                 auto scale_axis = [&](int16_t raw) -> uint32_t {
-                    return static_cast<uint32_t>(center + static_cast<int32_t>((raw / 32767.0f) * half));
+                    int32_t scaled = center + static_cast<int32_t>(std::lround((static_cast<double>(raw) / 32767.0) * half));
+                    return static_cast<uint32_t>(std::clamp(scaled, dev->axis_min, dev->axis_max));
                 };
                 if (pad) {
                     int16_t lt_raw = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
@@ -743,7 +747,8 @@ void build_dinput_vtables() {
                 int32_t center = (dev->axis_min + dev->axis_max) / 2;
                 int32_t half = (dev->axis_max - dev->axis_min) / 2;
                 auto scale_axis = [&](int16_t raw) -> uint32_t {
-                    return static_cast<uint32_t>(center + static_cast<int32_t>((raw / 32767.0f) * half));
+                    int32_t scaled = center + static_cast<int32_t>(std::lround((static_cast<double>(raw) / 32767.0) * half));
+                    return static_cast<uint32_t>(std::clamp(scaled, dev->axis_min, dev->axis_max));
                 };
                 if (joy) {
                     int naxes = SDL_GetNumJoystickAxes(joy);
@@ -1053,10 +1058,11 @@ void register_input() {
         if (idx >= 4 || !pvib) { ret_stdcall(c, 2, 1167u); return; }
         auto& g = g_inp();
         std::lock_guard<std::mutex> lk(g.mtx);
+        g.refresh_gamepads();
         SDL_Gamepad* pad = g.gamepads[idx];
         if (!pad) { ret_stdcall(c, 2, 1167u); return; }
-        uint16_t lo = mem_r16(pvib + 0);
-        uint16_t hi = mem_r16(pvib + 2);
+        uint16_t lo = is_app_focused() ? mem_r16(pvib + 0) : 0u;
+        uint16_t hi = is_app_focused() ? mem_r16(pvib + 2) : 0u;
         SDL_RumbleGamepad(pad, lo, hi, 250);
         ret_stdcall(c, 2, 0u);
     });
