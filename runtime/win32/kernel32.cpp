@@ -1180,25 +1180,46 @@ void register_kernel32() {
         uint64_t t_abs = mach_absolute_time();
         uint64_t now = (t_abs * g_tb_info.numer) / g_tb_info.denom;
 
-        // Hybrid sleep-then-spin for Burnout's 60 Hz frame-limiter loop (func_0083A370 @ L_0083A3B0):
-        // Replaces Criterion's 100% CPU busy-wait with kernel mach_wait_until() until 0.35 ms before
-        // the exact 60 Hz deadline, then lets the original loop micro-spin the final 0.35 ms (+/-1 us precision).
+        // Two-stage hybrid sleep-then-spin for Burnout's 60 Hz frame-limiter loop (func_0083A370 @ L_0083A3B0):
+        // Stage 1 wakes ~1.5 ms early to absorb macOS timer coalescing without overshooting 16.67 ms (fixes 57.8 FPS drift);
+        // Stage 2 steps down via short halving sleeps to 0.20 ms before the deadline, then yields the final 0.20 ms (+/-1 us precision).
         if (mem_r32(c->esp) == 0x0083A3B7u && c->esi != 0u && c->esi < 0xF0000000u) {
+            static thread_local bool s_qos_set = false;
+            if (!s_qos_set) {
+                pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+                s_qos_set = true;
+            }
             int64_t last_ns = static_cast<int64_t>(mem_r64(c->esi + 0x08u));
             int64_t period_ns = static_cast<int64_t>(mem_r64(c->esi + 0x28u));
             if (period_ns > 2000000 && period_ns <= 100000000) {
-                int64_t remaining_ns = (last_ns + period_ns) - static_cast<int64_t>(now);
-                constexpr int64_t kSpinTailNs = 350000; // 0.35 ms precision tail (Apple Silicon mach_wait_until jitter ~50-150us)
-                if (remaining_ns > kSpinTailNs && remaining_ns <= period_ns) {
-                    uint64_t sleep_ns = static_cast<uint64_t>(remaining_ns - kSpinTailNs);
-                    uint64_t delta_ticks = static_cast<uint64_t>(
-                        (static_cast<__uint128_t>(sleep_ns) * g_tb_info.denom) / g_tb_info.numer);
+                int64_t deadline_ns = last_ns + period_ns;
+                int64_t remaining_ns = deadline_ns - static_cast<int64_t>(now);
+                constexpr int64_t kCoarseMarginNs = 1500000; // 1.5 ms absorbs macOS coalescing
+                constexpr int64_t kFineTailNs     = 200000;  // 0.20 ms final precision tail
+                if (remaining_ns > kFineTailNs && remaining_ns <= period_ns) {
                     uint64_t before_ns = now;
-                    mach_wait_until(t_abs + delta_ticks);
-                    t_abs = mach_absolute_time();
-                    now = (t_abs * g_tb_info.numer) / g_tb_info.denom;
+                    if (remaining_ns > kCoarseMarginNs) {
+                        uint64_t sleep_ns = static_cast<uint64_t>(remaining_ns - kCoarseMarginNs);
+                        uint64_t delta_ticks = static_cast<uint64_t>(
+                            (static_cast<__uint128_t>(sleep_ns) * g_tb_info.denom) / g_tb_info.numer);
+                        mach_wait_until(t_abs + delta_ticks);
+                        t_abs = mach_absolute_time();
+                        now = (t_abs * g_tb_info.numer) / g_tb_info.denom;
+                        remaining_ns = deadline_ns - static_cast<int64_t>(now);
+                    }
+                    while (remaining_ns > kFineTailNs) {
+                        uint64_t slice_ns = static_cast<uint64_t>((remaining_ns - kFineTailNs) / 2);
+                        if (slice_ns < 50000ULL) slice_ns = 50000ULL;
+                        if (slice_ns > 400000ULL) slice_ns = 400000ULL;
+                        uint64_t delta_ticks = static_cast<uint64_t>(
+                            (static_cast<__uint128_t>(slice_ns) * g_tb_info.denom) / g_tb_info.numer);
+                        mach_wait_until(t_abs + delta_ticks);
+                        t_abs = mach_absolute_time();
+                        now = (t_abs * g_tb_info.numer) / g_tb_info.denom;
+                        remaining_ns = deadline_ns - static_cast<int64_t>(now);
+                    }
                     if (now > before_ns) record_frame_pacer_sleep_ns(now - before_ns);
-                } else if (remaining_ns > 0 && remaining_ns <= kSpinTailNs) {
+                } else if (remaining_ns > 0 && remaining_ns <= kFineTailNs) {
 #if defined(__aarch64__)
                     __asm__ volatile("yield");
 #endif
@@ -1210,7 +1231,22 @@ void register_kernel32() {
         ret_stdcall(c, 1, 1);
     });
     reg("GetTickCount", [](X86Context* c) {
-        ret_stdcall(c, 0, static_cast<uint32_t>(now_ns() / 1000000ULL));
+        static thread_local uint64_t s_last_ms = 0;
+        static thread_local uint32_t s_same_ms_streak = 0;
+        uint64_t ms = now_ns() / 1000000ULL;
+        if (ms == s_last_ms) {
+            if (++s_same_ms_streak >= 8u) {
+                // Tight GetTickCount() busy-wait (e.g. AutosaveThread/LoadThread 1000ms display hold):
+                // sleep 5 ms at 0% CPU instead of burning 100% of a core.
+                usleep(5000u);
+                ms = now_ns() / 1000000ULL;
+                s_same_ms_streak = 0;
+            }
+        } else {
+            s_same_ms_streak = 0;
+        }
+        s_last_ms = ms;
+        ret_stdcall(c, 0, static_cast<uint32_t>(ms));
     });
     auto adaptive_sleep_zero = []() {
         static thread_local uint64_t s_last_ns = 0;

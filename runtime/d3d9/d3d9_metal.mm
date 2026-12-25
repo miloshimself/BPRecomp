@@ -2199,11 +2199,12 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             }
         }
 
+        bool full_dst_cover = (dx0 <= 0.0f && dy0 <= 0.0f && (dx0 + dw) >= 1.0f && (dy0 + dh) >= 1.0f);
         MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = dst;
         rpd.colorAttachments[0].slice = dst_slice;
         rpd.colorAttachments[0].level = dst_level;
-        rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        rpd.colorAttachments[0].loadAction = full_dst_cover ? MTLLoadActionDontCare : MTLLoadActionLoad;
         rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
 
         bool use_gamma = apply_gamma && gamma_ramp_custom && gamma_lut_tex != nil;
@@ -4430,8 +4431,28 @@ void build_all_vtables() {
                         dw  = static_cast<float>(static_cast<int32_t>(mem_r32(dr_va + 8)) - static_cast<int32_t>(mem_r32(dr_va + 0))) / ds->width;
                         dh  = static_cast<float>(static_cast<int32_t>(mem_r32(dr_va + 12)) - static_cast<int32_t>(mem_r32(dr_va + 4))) / ds->height;
                     }
-                    g.blit_texture(st->mtl_tex, ss->slice, ss->level, sx0, sy0, sw, sh,
-                                   dt->mtl_tex, ds->slice, ds->level, dx0, dy0, dw, dh, filter != 1);
+                    // Hardware 1:1 blit fast path when formats, sample counts, and full dimensions match (avoids full-screen fragment shader pass)
+                    bool same_surface = (st->mtl_tex == dt->mtl_tex && ss->slice == ds->slice && ss->level == ds->level);
+                    if (!sr_va && !dr_va &&
+                        st->mtl_tex.pixelFormat == dt->mtl_tex.pixelFormat &&
+                        st->mtl_tex.sampleCount == dt->mtl_tex.sampleCount &&
+                        ss->width == ds->width && ss->height == ds->height) {
+                        if (!same_surface) {
+                            g.end_render_pass();
+                            g.ensure_cmd_buf();
+                            if (g.cmd_buf) {
+                                auto bl = [g.cmd_buf blitCommandEncoder];
+                                [bl copyFromTexture:st->mtl_tex sourceSlice:ss->slice sourceLevel:ss->level
+                                       sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(ss->width, ss->height, 1)
+                                          toTexture:dt->mtl_tex destinationSlice:ds->slice destinationLevel:ds->level
+                                  destinationOrigin:MTLOriginMake(0, 0, 0)];
+                                [bl endEncoding];
+                            }
+                        }
+                    } else {
+                        g.blit_texture(st->mtl_tex, ss->slice, ss->level, sx0, sy0, sw, sh,
+                                       dt->mtl_tex, ds->slice, ds->level, dx0, dy0, dw, dh, filter != 1);
+                    }
                     if (g.inspect_active && g.inspect_fp) {
                         std::fprintf(g.inspect_fp,
                                      "[STRETCH] src=t%u(%ux%u %s) -> dst=t%u(%ux%u %s) filter=%s\n",
