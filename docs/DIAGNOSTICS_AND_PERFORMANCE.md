@@ -58,26 +58,33 @@ Pressing **`Cmd + Shift + P`** captures a 2-second (120-frame) hardware-accurate
 
 ## 4. Measured Live 3D World Performance Architecture
 
-The table below reflects real live 1920×1080 Paradise City 3D world telemetry captured via `Cmd + Shift + P` on Apple M4 Pro:
+The table below reflects live native Retina (**3456 × 2234**, High settings) Paradise City 3D world telemetry captured via `Cmd + Shift + P` on Apple M4 Pro:
 
 | Metric | Live 3D World Measurement | Engineering Notes |
 |---|---|---|
-| **Frame Rate** | **59.97 – 60.00 FPS** | Locked to Criterion's 60 Hz physics tick |
-| **Frame Pacing (`avg` / `p95` / `p99`)** | **16.67 ms / 16.93 ms / 16.98 ms** | Hybrid `mach_wait_until` + 0.35 ms micro-spin tail |
-| **Draw Calls / Frame** | **3,039 – 5,045 draws/frame** | Full Paradise City traffic, shadows, reflections, sky, HUD |
-| **Main-Thread Game CPU** | **3.01 – 4.07 ms / frame** | ~18–24% of the 16.67 ms budget |
-| **Metal Draw Encoding** | **0.41 – 0.61 ms / frame** | ~0.12 µs per Metal draw call |
-| **Idle 0%-CPU Pacer Sleep** | **12.0 – 13.2 ms / frame** | >72% of main-thread frame time asleep at 0% CPU |
-| **Metal PSO Bind Reduction** | **~95.4% skipped** (`~210` binds for `~4,600` draws) | Per-pass state shadowing & dirty-flag caching |
-| **Metal DepthStencil Reduction** | **~99.3% skipped** (`~30` binds for `~4,600` draws) | Per-pass state shadowing |
-| **Constant Buffer Bandwidth** | **~1.5 – 2.3 MB/frame** (~94% cut from ~38 MB/f) | `max_const_reg` trimming + byte-diff dirty tracking |
+| **Resolution & Graphics** | **3456 × 2234 (Native Retina, High)** | 7.72M pixels/frame (4× 1080p) |
+| **Frame Rate** | **59.94 – 60.02 FPS** | Locked to Criterion's 60 Hz physics tick |
+| **Frame Pacing (`avg` / `p50` / `p95`)** | **16.66–16.68 ms / 16.63–16.67 ms / 16.93–17.18 ms** | Two-stage `QOS_CLASS_USER_INTERACTIVE` `mach_wait_until` pacer + `0.20 ms` `yield` tail |
+| **Total Process CPU (all ~20 threads)** | **63.1 – 65.0%** (`66.2 – 68.3%` at `5.1k–5.6k` draws/f) | ~0.64 of 1 core (~4.5% of M4 Pro capacity), including 500 Hz sampler overhead |
+| **Draw Calls / Frame** | **3,671 – 5,620 draws/frame** | Full Paradise City traffic, shadows, reflections, sky, HUD |
+| **Main-Thread Game CPU (`BP_Render_Main`)** | **3.06 – 3.55 ms / frame** (`11.8 – 13.4%` CPU) | ~18–21% of the 16.67 ms budget |
+| **Metal Draw Encoding** | **0.45 – 0.51 ms / frame** | ~0.09–0.12 µs per Metal draw call |
+| **Idle 0%-CPU Pacer Sleep** | **12.59 – 13.15 ms / frame** | **76–79%** of main-thread frame time asleep at 0% CPU |
+| **Audio Engine (`RWAudioCore Dac`)** | **9.4 – 12.0% CPU** | Down from `25–31%` via NEON DSP + local register promotion |
+| **6× Job Manager Worker Threads** | **13.4 – 15.2% combined** (`2.0 – 2.7%` each) | Down from `~41%` combined |
+| **Metal PSO Bind Reduction** | **~95.5% skipped** (`~191–213` binds for `~4,300–5,600` draws) | Per-pass state shadowing & dirty-flag caching |
+| **Metal DepthStencil Reduction** | **~99.3% skipped** (`~28–33` binds per frame) | Per-pass state shadowing |
+| **Constant Buffer Bandwidth** | **~1.9 – 2.6 MB/frame** (~94% cut from ~38 MB/f) | `max_const_reg` trimming + dirty-checked uploads |
+| **Compiled ARM64 Binary Size** | **39 MB** (down from `50 MB`, `-22%`) | Global `-O3`, NEON SSE lifting, cached `g_mem`, local `SROA` register promotion |
 
 ### Key Performance Optimizations Built Into BPRecomp
-- **Hybrid `mach_wait_until` 60 Hz Frame Pacer** ([kernel32.cpp](../runtime/win32/kernel32.cpp)): Eliminates Criterion's 100%-CPU QPC busy-wait on 120 Hz ProMotion and windowed displays.
-- **Per-Handle Synchronization Mutexes & CVs** ([win32_common.h](../runtime/win32/win32_common.h), [kernel32.cpp](../runtime/win32/kernel32.cpp)): Eliminates global lock contention and thread thundering herds across all ~20 guest threads.
-- **Job Manager Idle Wakeup Tuning & Adaptive `Sleep(0)`** ([kernel32.cpp](../runtime/win32/kernel32.cpp)): Cuts idle `Job Thread` polling wakeups by 10× without adding job latency (`SetEvent` still wakes in `<5 µs`), and backs off tight `Sleep(0)` spin loops after 4 `sched_yield()`s.
-- **Native Apple Silicon CRT & NEON Audio DSP Fast Paths** ([emitter.cpp](../recompiler/src/emitter.cpp)): Replaces emulated x86 `memset`/`memmove` and `RWAudioCore` float scale/mix-add loops with hardware-accelerated native code, alongside `-O3` on hot recompiled chunks and all runtime libraries.
-- **Lock-Free AEMS Audio Dispatch Cache** ([dispatch.cpp](../runtime/cpu/dispatch.cpp)): 256-entry atomic cache in front of relocated AEMS DSP lookups.
+- **Local Non-Escaping `X86Context` Register Promotion (`SROA` / `mem2reg`)** ([lifter.cpp](../recompiler/src/lifter.cpp), [aems_recomp.cpp](../recompiler/src/aems_recomp.cpp)): Promotes touched GPRs, EFLAGS, FPU, MMX, and XMM registers into a local non-escaping `X86Context` synced around external calls across **32,033 of 32,914 functions (97.3% of the game + all 24 AEMS audio DSP modules)**, letting LLVM keep x86 state in native ARM64 registers (`w0..w28`, `v0..v31`), eliminating 128-bit XMM store-to-load forwarding stalls, and dead-eliminating unused EFLAGS across entire functions.
+- **Global 128-bit ARM64 NEON SSE Lifting & Cached `g_mem`** ([x86_context.h](../runtime/cpu/x86_context.h), [lifter_simd.cpp](../recompiler/src/lifter_simd.cpp), [emitter.cpp](../recompiler/src/emitter.cpp)): Lifts packed SSE/SSE2 instructions directly to 16-byte Clang vectors and bit-exact ARM64 NEON intrinsics, uses single-instruction `MOVSS`/`MOVSD`/`MOVD`/`MOVQ` vector initializers and a 4-instruction `bp_parity8` lookup, caches `uint8_t* __restrict _m = g_mem` per function to eliminate per-store global reloads, and compiles all 128 chunks + `recomp_aems.c` at `-O3`.
+- **Zero-Overhead COM/IAT Dispatch & Lock-Free AEMS Cache** ([dispatch.h](../runtime/cpu/dispatch.h), [dispatch.cpp](../runtime/cpu/dispatch.cpp)): Routes captureless Win32/COM thunks directly through raw `BpFunc` pointers (zero `std::function` overhead) with direct table lookups in `bp_call_indirect`/`bp_jmp_indirect` and a 256-entry atomic cache for relocated AEMS DSP lookups.
+- **Zero-ARC Metal Draw Path & TBDR Bandwidth Optimizations** ([d3d9_metal.mm](../runtime/d3d9/d3d9_metal.mm)): Uses `__unsafe_unretained` handles and cached `ring_ptr[3]` pointers in the per-draw loop (zero `objc_retain`/`objc_release` per draw), `setVertexBufferOffset:`/`setFragmentBufferOffset:` for constant/vertex ring updates, `MTLLoadActionDontCare` on full-target blits/presents, a hardware `MTLBlitCommandEncoder copyFromTexture:` fast path for 1:1 `StretchRect`, and early-out state/constant dirty checks.
+- **Two-Stage `mach_wait_until` 60.00 Hz Frame Pacer & `GetTickCount` Busy-Wait Killer** ([kernel32.cpp](../runtime/win32/kernel32.cpp)): Promotes the pacer thread (`0x0083A3B7`) to `QOS_CLASS_USER_INTERACTIVE` and sleeps in coarse + adaptive halving stages down to a `0.20 ms` ARM64 `yield` tail for exact 60.00 Hz pacing on 120 Hz ProMotion displays; detects sustained same-millisecond `GetTickCount` spin loops (such as `AutosaveThread`) and sleeps at 0% CPU.
+- **Per-Handle Synchronization & Job Manager Wakeup Tuning** ([win32_common.h](../runtime/win32/win32_common.h), [kernel32.cpp](../runtime/win32/kernel32.cpp)): Dedicated per-handle mutexes and condition variables eliminate global lock contention and thread thundering herds across ~20 guest threads; raises idle `Job Thread` fallback polling timeout (`1 ms → 10 ms`) while keeping `<5 µs` `SetEvent` wakeups, and backs off tight `Sleep(0)` spin loops after 4 `sched_yield()`s.
+- **Native Apple Silicon CRT & NEON Hot-Path Emitters** ([emitter.cpp](../recompiler/src/emitter.cpp)): Replaces top profiled emulated loops (`memset`/`memmove`, `RWAudioCore` float scale/mix-add/linear resampler, EALayer3 polyphase synthesis filterbank & overlap-add, Job Manager `uint8↔float4` unpack/pack/blend, shader-constant gather, and 64-bit draw-key sorting) with bit-exact native C and ARM64 NEON implementations.
 
 ---
 
