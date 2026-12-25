@@ -33,84 +33,67 @@ Because this is still a **work in progress**, you may still encounter occasional
 ## Requirements
 
 - **Mac with Apple Silicon** (M1 / M2 / M3 / M4 series) running **macOS 14.0 (Sonoma) or later**
-- **Xcode Command Line Tools**
-- **Homebrew** with `cmake`, `sdl3`, and `capstone`
-- **Your own legally owned PC copy** of *Burnout Paradise: The Ultimate Box* (v1.1.0.0)
+- **Xcode Command Line Tools** (`xcode-select --install`) and **[Homebrew](https://brew.sh)**
+- **Your own legally owned PC copy** of *Burnout Paradise: The Ultimate Box* (PC v1.1.0.0 — **not** the 64-bit Remastered edition)
 
 ---
 
-## Easy Installation & Build Guide
+## Quick Install (Recommended — One Command)
+
+Open **Terminal** and run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/miloshimself/BPRecomp/main/install.sh | bash
+```
+
+The installer will automatically:
+1. Check your Mac and install any missing Homebrew dependencies (`cmake`, `sdl3`, `capstone`).
+2. Clone `BPRecomp` into `~/BPRecomp`.
+3. Open a **macOS Finder folder picker** so you can select your *Burnout Paradise: The Ultimate Box* PC folder (no manual file copying required!).
+4. Validate your `BurnoutParadise.exe` (PC v1.1.0.0) and game folders upfront.
+5. Recompile the game natively for Apple Silicon, package a **self-contained `Burnout Paradise - The Ultimate Box.app`**, and offer to install it directly into **`/Applications`** and launch it!
+
+> [!TIP]
+> If you already cloned the repository locally, just run `./install.sh` (or `./install.sh "/path/to/Burnout Paradise"`). Use `./install.sh --no-bundle-game` if you prefer to keep the game files external instead of bundled inside the `.app`.
+
+<details>
+<summary><strong>Manual Build Instructions (for developers / advanced users)</strong></summary>
 
 ### 1. Install Build Prerequisites
-
-Install Xcode Command Line Tools (if not already installed) and the required Homebrew packages:
 
 ```bash
 xcode-select --install
 brew install cmake sdl3 capstone
 ```
 
-### 2. Clone the Repository
+### 2. Clone the Repository & Add Your Game Files
 
 ```bash
 git clone https://github.com/miloshimself/BPRecomp.git
 cd BPRecomp
 ```
 
-### 3. Add Your Own Game Files
+Copy your legally owned *Burnout Paradise: The Ultimate Box* (PC v1.1.0.0) installation into `game/` (containing `BurnoutParadise.exe`, `SHADERS.BNDL`, `SOUND/`, `VEHICLES/`, `GUIAPT/`, etc.).
 
-Copy the contents of your legally owned *Burnout Paradise: The Ultimate Box* PC installation into a folder named `game/` inside the repository root:
-
-```text
-BPRecomp/
-├── game/
-│   ├── BurnoutParadise.exe
-│   ├── Burnout.ico
-│   ├── SOUND/
-│   ├── VEHICLES/
-│   ├── UI/
-│   └── ... (all other original game files and folders)
-├── recompiler/
-├── runtime/
-└── tools/
-```
-
-### 4. Build the Static Recompiler Tools
+### 3. Build the Recompiler & Recompile Your Game Binary
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target bp_recomp bp_recomp_aems -j$(sysctl -n hw.ncpu)
-```
-
-### 5. Recompile Your Game Binary
-
-Run the static recompiler on your `BurnoutParadise.exe` and AEMS audio DSP modules to generate native C sources locally in `generated/`:
-
-```bash
 ./build/recompiler/bp_recomp game/BurnoutParadise.exe --emit-dir generated
 ./build/recompiler/bp_recomp_aems game/BurnoutParadise.exe game generated/recomp_aems.c
 ```
 
-### 6. Build the Native macOS Game & App Bundle
-
-Reconfigure CMake so it picks up `generated/`, compile the native ARM64 executable, and package the standalone `.app` bundle:
+### 4. Build the Native ARM64 Game & Package the App
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target BurnoutParadise -j$(sysctl -n hw.ncpu)
-./tools/package_app.sh
-```
-
-### 7. Play!
-
-Double-click **`Burnout Paradise - The Ultimate Box.app`** in Finder, or launch it from Terminal:
-
-```bash
+./tools/package_app.sh --bundle-game game
 open "Burnout Paradise - The Ultimate Box.app"
 ```
 
-> [!TIP]
-> The app automatically discovers `game/` when it sits next to `Burnout Paradise - The Ultimate Box.app`, or you can move `game/` inside `Burnout Paradise - The Ultimate Box.app/Contents/Resources/game` to create a completely self-contained macOS app bundle you can drag into `/Applications`.
+</details>
 
 ---
 
@@ -123,6 +106,8 @@ open "Burnout Paradise - The Ultimate Box.app"
 | `--windowed` / `-w` | Launch in windowed mode |
 | `--fullscreen` / `-f` | Launch in fullscreen mode (default) |
 | `--game-dir <path>` | Specify a custom path to your `game/` directory |
+
+If you ever move the `.app` without bundling your game files inside it, launching the app will automatically show a native macOS Finder dialog letting you select your game folder and remember it.
 
 ### Savegames & Configuration
 
@@ -142,6 +127,7 @@ Savegames and `Config.ini` are stored in:
 
 ## Architecture Overview
 
+- **[install.sh](install.sh)**: One-command macOS installer with dependency checks, Finder folder picker, upfront PE32/v1.1.0.0 validation, and `/Applications` setup.
 - **[recompiler/](recompiler/)**: Custom 32-bit x86 (x86/x87/MMX/SSE/SSE2) static recompiler (`bp_recomp`) with PE32 loader, CFG & switch-table analyzer, C emitter, and relocated AEMS audio DSP module recompiler (`bp_recomp_aems`).
 - **[runtime/cpu/](runtime/cpu/)**: Flat 4 GiB guest virtual address space, `X86Context`, and `O(1)` direct/indirect function & thunk dispatch.
 - **[runtime/d3d9/](runtime/d3d9/)**: Direct3D 9 → Apple Metal renderer (`d3d9_metal.mm`) and HLSL SM3.0 → MSL transpiler (`d3dx_hlsl_to_msl.cpp`) supporting cascaded shadows, MRT, cubemaps, volume LUTs, sRGB views, and Retina backbuffers.

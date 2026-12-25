@@ -4,11 +4,49 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="${ROOT_DIR}/Burnout Paradise - The Ultimate Box.app"
 BIN_SRC="${ROOT_DIR}/build/runtime/BurnoutParadise"
-ICO_SRC="${ROOT_DIR}/game/Burnout.ico"
+GAME_SRC=""
+BUNDLE_GAME=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --bundle-game)
+            BUNDLE_GAME=1
+            if [[ $# -ge 2 && "$2" != --* ]]; then
+                GAME_SRC="$2"
+                shift 2
+            else
+                GAME_SRC="${ROOT_DIR}/game"
+                shift
+            fi
+            ;;
+        --game-dir)
+            GAME_SRC="$2"
+            shift 2
+            ;;
+        --output|-o)
+            APP_DIR="$2"
+            shift 2
+            ;;
+        --help|-h)
+            echo "Usage: $0 [--bundle-game [game_dir]] [--game-dir <dir>] [--output <App.app>]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 1
+            ;;
+    esac
+done
 
 if [[ ! -x "${BIN_SRC}" ]]; then
-    echo "Error: ${BIN_SRC} not found. Run 'cmake --build build --target BurnoutParadise' first."
+    echo "Error: ${BIN_SRC} not found. Run 'cmake --build build --target BurnoutParadise' first." >&2
     exit 1
+fi
+
+ICON_SEARCH_DIR="${GAME_SRC:-${ROOT_DIR}/game}"
+ICO_SRC=""
+if [[ -d "${ICON_SEARCH_DIR}" ]]; then
+    ICO_SRC="$(find "${ICON_SEARCH_DIR}" -maxdepth 1 -iname 'burnout.ico' -print -quit 2>/dev/null || true)"
 fi
 
 echo "==> Packaging ${APP_DIR}"
@@ -33,7 +71,7 @@ if [[ -n "${SDL_LIB}" && -f "${SDL_LIB}" ]]; then
 fi
 
 # 3. Convert Burnout.ico -> macOS BurnoutParadise.icns (multi-resolution PNG-backed ICNS)
-if [[ -f "${ICO_SRC}" ]]; then
+if [[ -n "${ICO_SRC}" && -f "${ICO_SRC}" ]]; then
     ICONSET_TMP="/tmp/bp_iconset_$$"
     rm -rf "${ICONSET_TMP}"
     mkdir -p "${ICONSET_TMP}"
@@ -66,7 +104,21 @@ PY
     echo "  Generated BurnoutParadise.icns"
 fi
 
-# 4. Write Info.plist
+# 4. Optionally bundle user's game files inside Contents/Resources/game for a self-contained app
+if [[ "${BUNDLE_GAME}" -eq 1 ]]; then
+    if [[ ! -d "${GAME_SRC}" ]]; then
+        echo "Error: --bundle-game directory not found: ${GAME_SRC}" >&2
+        exit 1
+    fi
+    echo "  Bundling game data into Contents/Resources/game (using APFS clone if available)..."
+    DEST_GAME="${APP_DIR}/Contents/Resources/game"
+    if ! cp -cR "${GAME_SRC}" "${DEST_GAME}" 2>/dev/null; then
+        rm -rf "${DEST_GAME}"
+        cp -R "${GAME_SRC}" "${DEST_GAME}"
+    fi
+fi
+
+# 5. Write Info.plist
 cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -106,7 +158,10 @@ cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-# 5. Ad-hoc sign bundle for Apple Silicon execution
+# 6. Ad-hoc sign bundle for Apple Silicon execution
 codesign --force --deep --sign - "${APP_DIR}"
 echo "==> Successfully packaged ${APP_DIR}"
-ls -lh "${APP_DIR}/Contents/MacOS/BurnoutParadise" "${APP_DIR}/Contents/Frameworks/libSDL3.0.dylib" "${APP_DIR}/Contents/Resources/BurnoutParadise.icns"
+ls -lh "${APP_DIR}/Contents/MacOS/BurnoutParadise" "${APP_DIR}/Contents/Frameworks/libSDL3.0.dylib"
+if [[ -f "${APP_DIR}/Contents/Resources/BurnoutParadise.icns" ]]; then
+    ls -lh "${APP_DIR}/Contents/Resources/BurnoutParadise.icns"
+fi

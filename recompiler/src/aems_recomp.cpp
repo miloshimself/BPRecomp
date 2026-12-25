@@ -82,12 +82,37 @@ int main(int argc, char** argv) {
     std::vector<AemsModule> mods;
     uint32_t next_synth_va = 0x01300000u;
 
-    fs::path aems_dir = fs::path(game_dir) / "SOUND" / "AEMS";
+    auto find_child_ci = [](const fs::path& dir, const std::string& want) -> fs::path {
+        std::string want_lo = want;
+        std::transform(want_lo.begin(), want_lo.end(), want_lo.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::error_code ec;
+        if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return {};
+        for (const auto& ent : fs::directory_iterator(dir, ec)) {
+            std::string n = ent.path().filename().string();
+            std::string lo = n;
+            std::transform(lo.begin(), lo.end(), lo.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lo == want_lo) return ent.path();
+        }
+        return {};
+    };
+
+    fs::path sound_dir = find_child_ci(fs::path(game_dir), "SOUND");
+    fs::path aems_dir = sound_dir.empty() ? fs::path() : find_child_ci(sound_dir, "AEMS");
+    if (aems_dir.empty() || !fs::is_directory(aems_dir)) {
+        std::fprintf(stderr, "[AEMS] Error: could not find SOUND/AEMS directory inside %s\n", game_dir.c_str());
+        return 1;
+    }
+
     std::vector<fs::path> bundles;
     for (const auto& ent : fs::directory_iterator(aems_dir)) {
         if (!ent.is_regular_file()) continue;
         std::string fn = ent.path().filename().string();
-        if (fn.size() > 7 && fn.substr(fn.size() - 7) == ".BUNDLE") bundles.push_back(ent.path());
+        std::string lo = fn;
+        std::transform(lo.begin(), lo.end(), lo.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lo.size() > 7 && lo.substr(lo.size() - 7) == ".bundle") bundles.push_back(ent.path());
     }
     std::sort(bundles.begin(), bundles.end());
 

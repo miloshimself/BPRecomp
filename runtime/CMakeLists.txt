@@ -123,7 +123,9 @@ target_compile_options(bp_runtime_input PRIVATE -O3 -Wall -Wextra -Wno-unused-pa
 if(TARGET bp_game_recomp)
     add_executable(BurnoutParadise
         launcher/main.cpp
+        launcher/macos_dialogs.mm
     )
+    set_source_files_properties(launcher/macos_dialogs.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     target_link_libraries(BurnoutParadise PRIVATE
         bp_game_recomp
         bp_runtime_d3d9
