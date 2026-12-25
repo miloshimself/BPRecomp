@@ -45,7 +45,7 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
                 if (pred >= 0) {
                     int d = xmm_index(op0().reg);
                     if (is_ps) {
-                        out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; for (int _i=0;_i<4;++_i) ctx->xmm[" << d << "].u32[_i] = sse_cmp_f32(ctx->xmm[" << d << "].f[_i], _s.f[_i], " << pred << "); }\n";
+                        out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; ctx->xmm[" << d << "].vu32 = sse_cmpps(ctx->xmm[" << d << "].vf, _s.vf, " << pred << "); }\n";
                     } else if (is_ss) {
                         std::string b = (op1().type == X86_OP_REG) ? ("ctx->xmm[" + std::to_string(xmm_index(op1().reg)) + "].f[0]") : ("mem_rf32(" + mem_addr(x86, op1().mem) + ")");
                         out << "    ctx->xmm[" << d << "].u32[0] = sse_cmp_f32(ctx->xmm[" << d << "].f[0], " << b << ", " << pred << ");\n";
@@ -173,14 +173,14 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
         case X86_INS_ADDPS: case X86_INS_SUBPS: case X86_INS_MULPS: case X86_INS_DIVPS:
         case X86_INS_MINPS: case X86_INS_MAXPS: {
             int d = xmm_index(op0().reg);
-            out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; for (int _i=0;_i<4;++_i) { float _a = ctx->xmm[" << d << "].f[_i], _b = _s.f[_i]; ctx->xmm[" << d << "].f[_i] = ";
-            if (id == X86_INS_ADDPS) out << "_a + _b";
-            else if (id == X86_INS_SUBPS) out << "_a - _b";
-            else if (id == X86_INS_MULPS) out << "_a * _b";
-            else if (id == X86_INS_DIVPS) out << "_a / _b";
-            else if (id == X86_INS_MINPS) out << "(_a < _b ? _a : _b)";
-            else out << "(_a > _b ? _a : _b)";
-            out << "; } }\n";
+            out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; ";
+            if (id == X86_INS_ADDPS)      out << "ctx->xmm[" << d << "].vf = ctx->xmm[" << d << "].vf + _s.vf;";
+            else if (id == X86_INS_SUBPS) out << "ctx->xmm[" << d << "].vf = ctx->xmm[" << d << "].vf - _s.vf;";
+            else if (id == X86_INS_MULPS) out << "ctx->xmm[" << d << "].vf = ctx->xmm[" << d << "].vf * _s.vf;";
+            else if (id == X86_INS_DIVPS) out << "ctx->xmm[" << d << "].vf = ctx->xmm[" << d << "].vf / _s.vf;";
+            else if (id == X86_INS_MINPS) out << "ctx->xmm[" << d << "].vf = sse_minps(ctx->xmm[" << d << "].vf, _s.vf);";
+            else                          out << "ctx->xmm[" << d << "].vf = sse_maxps(ctx->xmm[" << d << "].vf, _s.vf);";
+            out << " }\n";
             return true;
         }
         case X86_INS_ADDSS: case X86_INS_SUBSS: case X86_INS_MULSS: case X86_INS_DIVSS:
@@ -202,14 +202,14 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
         case X86_INS_ADDPD: case X86_INS_SUBPD: case X86_INS_MULPD: case X86_INS_DIVPD:
         case X86_INS_MINPD: case X86_INS_MAXPD: {
             int d = xmm_index(op0().reg);
-            out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; for (int _i=0;_i<2;++_i) { double _a = ctx->xmm[" << d << "].d[_i], _b = _s.d[_i]; ctx->xmm[" << d << "].d[_i] = ";
-            if (id == X86_INS_ADDPD) out << "_a + _b";
-            else if (id == X86_INS_SUBPD) out << "_a - _b";
-            else if (id == X86_INS_MULPD) out << "_a * _b";
-            else if (id == X86_INS_DIVPD) out << "_a / _b";
-            else if (id == X86_INS_MINPD) out << "(_a < _b ? _a : _b)";
-            else out << "(_a > _b ? _a : _b)";
-            out << "; } }\n";
+            out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; ";
+            if (id == X86_INS_ADDPD)      out << "ctx->xmm[" << d << "].vd = ctx->xmm[" << d << "].vd + _s.vd;";
+            else if (id == X86_INS_SUBPD) out << "ctx->xmm[" << d << "].vd = ctx->xmm[" << d << "].vd - _s.vd;";
+            else if (id == X86_INS_MULPD) out << "ctx->xmm[" << d << "].vd = ctx->xmm[" << d << "].vd * _s.vd;";
+            else if (id == X86_INS_DIVPD) out << "ctx->xmm[" << d << "].vd = ctx->xmm[" << d << "].vd / _s.vd;";
+            else if (id == X86_INS_MINPD) out << "ctx->xmm[" << d << "].vd = sse_minpd(ctx->xmm[" << d << "].vd, _s.vd);";
+            else                          out << "ctx->xmm[" << d << "].vd = sse_maxpd(ctx->xmm[" << d << "].vd, _s.vd);";
+            out << " }\n";
             return true;
         }
         case X86_INS_ADDSD: case X86_INS_SUBSD: case X86_INS_MULSD: case X86_INS_DIVSD:
@@ -232,9 +232,11 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
         // Sqrt / Rsqrt / Rcp
         case X86_INS_SQRTPS: case X86_INS_RSQRTPS: case X86_INS_RCPPS: {
             int d = xmm_index(op0().reg);
-            const char* expr = (id == X86_INS_SQRTPS) ? "sqrtf(_s.f[_i])"
-                             : (id == X86_INS_RSQRTPS ? "(1.0f / sqrtf(_s.f[_i]))" : "(1.0f / _s.f[_i])");
-            out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; for (int _i=0;_i<4;++_i) ctx->xmm[" << d << "].f[_i] = " << expr << "; }\n";
+            out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; ";
+            if (id == X86_INS_SQRTPS)       out << "ctx->xmm[" << d << "].vf = sse_sqrtps(_s.vf);";
+            else if (id == X86_INS_RSQRTPS) out << "ctx->xmm[" << d << "].vf = ((bp_v4f){1.0f,1.0f,1.0f,1.0f}) / sse_sqrtps(_s.vf);";
+            else                            out << "ctx->xmm[" << d << "].vf = ((bp_v4f){1.0f,1.0f,1.0f,1.0f}) / _s.vf;";
+            out << " }\n";
             return true;
         }
         case X86_INS_SQRTSS: case X86_INS_RSQRTSS: case X86_INS_RCPSS: {
@@ -271,8 +273,8 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
                     << "; }\n";
             } else {
                 int d = xmm_index(op0().reg);
-                out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; for (int _i=0;_i<2;++_i) ctx->xmm[" << d << "].u64[_i] = "
-                    << (is_andn ? "(~ctx->xmm[" + std::to_string(d) + "].u64[_i] & _s.u64[_i])" : "(ctx->xmm[" + std::to_string(d) + "].u64[_i] " + sym + " _s.u64[_i])")
+                out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; ctx->xmm[" << d << "].vu64 = "
+                    << (is_andn ? "(~ctx->xmm[" + std::to_string(d) + "].vu64 & _s.vu64)" : "(ctx->xmm[" + std::to_string(d) + "].vu64 " + sym + " _s.vu64)")
                     << "; }\n";
             }
             return true;
@@ -300,7 +302,7 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
             bool is_scalar = (id == X86_INS_CMPSS || id == X86_INS_CMPSD);
             int d = xmm_index(op0().reg);
             if (!is_double && !is_scalar) {
-                out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; for (int _i=0;_i<4;++_i) ctx->xmm[" << d << "].u32[_i] = sse_cmp_f32(ctx->xmm[" << d << "].f[_i], _s.f[_i], " << pred << "); }\n";
+                out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; ctx->xmm[" << d << "].vu32 = sse_cmpps(ctx->xmm[" << d << "].vf, _s.vf, " << pred << "); }\n";
             } else if (!is_double && is_scalar) {
                 std::string b = (op1().type == X86_OP_REG) ? ("ctx->xmm[" + std::to_string(xmm_index(op1().reg)) + "].f[0]") : ("mem_rf32(" + mem_addr(x86, op1().mem) + ")");
                 out << "    ctx->xmm[" << d << "].u32[0] = sse_cmp_f32(ctx->xmm[" << d << "].f[0], " << b << ", " << pred << ");\n";
@@ -318,28 +320,24 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
             int d = xmm_index(op0().reg);
             uint8_t imm = static_cast<uint8_t>(op2().imm);
             out << "    { XmmReg _a = ctx->xmm[" << d << "], _b = " << read_xmm_op(x86, op1(), 16)
-                << "; ctx->xmm[" << d << "].u32[0] = _a.u32[" << (imm & 3)
-                << "]; ctx->xmm[" << d << "].u32[1] = _a.u32[" << ((imm >> 2) & 3)
-                << "]; ctx->xmm[" << d << "].u32[2] = _b.u32[" << ((imm >> 4) & 3)
-                << "]; ctx->xmm[" << d << "].u32[3] = _b.u32[" << ((imm >> 6) & 3) << "]; }\n";
+                << "; ctx->xmm[" << d << "].vu32 = __builtin_shufflevector(_a.vu32, _b.vu32, "
+                << (imm & 3) << ", " << ((imm >> 2) & 3) << ", " << (4 + ((imm >> 4) & 3)) << ", " << (4 + ((imm >> 6) & 3)) << "); }\n";
             return true;
         }
         case X86_INS_SHUFPD: {
             int d = xmm_index(op0().reg);
             uint8_t imm = static_cast<uint8_t>(op2().imm);
             out << "    { XmmReg _a = ctx->xmm[" << d << "], _b = " << read_xmm_op(x86, op1(), 16)
-                << "; ctx->xmm[" << d << "].u64[0] = _a.u64[" << (imm & 1)
-                << "]; ctx->xmm[" << d << "].u64[1] = _b.u64[" << ((imm >> 1) & 1) << "]; }\n";
+                << "; ctx->xmm[" << d << "].vu64 = __builtin_shufflevector(_a.vu64, _b.vu64, "
+                << (imm & 1) << ", " << (2 + ((imm >> 1) & 1)) << "); }\n";
             return true;
         }
         case X86_INS_PSHUFD: {
             int d = xmm_index(op0().reg);
             uint8_t imm = static_cast<uint8_t>(op2().imm);
             out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16)
-                << "; ctx->xmm[" << d << "].u32[0] = _s.u32[" << (imm & 3)
-                << "]; ctx->xmm[" << d << "].u32[1] = _s.u32[" << ((imm >> 2) & 3)
-                << "]; ctx->xmm[" << d << "].u32[2] = _s.u32[" << ((imm >> 4) & 3)
-                << "]; ctx->xmm[" << d << "].u32[3] = _s.u32[" << ((imm >> 6) & 3) << "]; }\n";
+                << "; ctx->xmm[" << d << "].vu32 = __builtin_shufflevector(_s.vu32, _s.vu32, "
+                << (imm & 3) << ", " << ((imm >> 2) & 3) << ", " << ((imm >> 4) & 3) << ", " << ((imm >> 6) & 3) << "); }\n";
             return true;
         }
         case X86_INS_PSHUFW: {
@@ -356,15 +354,16 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
             int d = xmm_index(op0().reg);
             int base = (id == X86_INS_UNPCKHPS) ? 2 : 0;
             out << "    { XmmReg _a = ctx->xmm[" << d << "], _b = " << read_xmm_op(x86, op1(), 16)
-                << "; ctx->xmm[" << d << "].u32[0]=_a.u32[" << base << "]; ctx->xmm[" << d << "].u32[1]=_b.u32[" << base
-                << "]; ctx->xmm[" << d << "].u32[2]=_a.u32[" << (base+1) << "]; ctx->xmm[" << d << "].u32[3]=_b.u32[" << (base+1) << "]; }\n";
+                << "; ctx->xmm[" << d << "].vu32 = __builtin_shufflevector(_a.vu32, _b.vu32, "
+                << base << ", " << (4 + base) << ", " << (base + 1) << ", " << (4 + base + 1) << "); }\n";
             return true;
         }
         case X86_INS_UNPCKLPD: case X86_INS_UNPCKHPD: {
             int d = xmm_index(op0().reg);
             int idx = (id == X86_INS_UNPCKHPD) ? 1 : 0;
             out << "    { XmmReg _a = ctx->xmm[" << d << "], _b = " << read_xmm_op(x86, op1(), 16)
-                << "; ctx->xmm[" << d << "].u64[0]=_a.u64[" << idx << "]; ctx->xmm[" << d << "].u64[1]=_b.u64[" << idx << "]; }\n";
+                << "; ctx->xmm[" << d << "].vu64 = __builtin_shufflevector(_a.vu64, _b.vu64, "
+                << idx << ", " << (2 + idx) << "); }\n";
             return true;
         }
 
@@ -411,7 +410,7 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
         }
         case X86_INS_CVTDQ2PS: {
             int d = xmm_index(op0().reg);
-            out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; for (int _i=0;_i<4;++_i) ctx->xmm[" << d << "].f[_i] = (float)_s.i32[_i]; }\n";
+            out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; ctx->xmm[" << d << "].vf = __builtin_convertvector(_s.vi32, bp_v4f); }\n";
             return true;
         }
         case X86_INS_CVTDQ2PD: {
@@ -442,8 +441,7 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
         // ---- Masks ----
         case X86_INS_MOVMSKPS: {
             int s = xmm_index(op1().reg);
-            out << "    { uint32_t _m = ((ctx->xmm[" << s << "].u32[0]>>31)&1u) | (((ctx->xmm[" << s << "].u32[1]>>31)&1u)<<1) "
-                << "| (((ctx->xmm[" << s << "].u32[2]>>31)&1u)<<2) | (((ctx->xmm[" << s << "].u32[3]>>31)&1u)<<3); "
+            out << "    { uint32_t _m = sse_movmskps(ctx->xmm[" << s << "].vu32); "
                 << write_op(x86, op0(), "_m", 4) << "; }\n";
             return true;
         }
@@ -484,7 +482,10 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
                 else out << "    { MmxReg _s = " << read_mm_op(x86, op1()) << "; for (int _i=0;_i<" << n64 << ";++_i) ctx->mm[" << d << "]." << fld << "[_i] " << sym << "= _s." << fld << "[_i]; }\n";
             } else {
                 int d = xmm_index(op0().reg);
-                out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; for (int _i=0;_i<" << (n64 * 2) << ";++_i) ctx->xmm[" << d << "]." << fld << "[_i] " << sym << "= _s." << fld << "[_i]; }\n";
+                const char* vfld = (id == X86_INS_PADDB || id == X86_INS_PSUBB) ? "vu8"
+                                 : (id == X86_INS_PADDW || id == X86_INS_PSUBW) ? "vu16"
+                                 : (id == X86_INS_PADDD || id == X86_INS_PSUBD) ? "vu32" : "vu64";
+                out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; ctx->xmm[" << d << "]." << vfld << " " << sym << "= _s." << vfld << "; }\n";
             }
             return true;
         }
@@ -677,7 +678,7 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
             // Capstone 5 quirk: cmpneqps / cmpneqpd can decode with alternate alias ID
             if (std::strcmp(insn.mnemonic, "cmpneqps") == 0) {
                 int d = xmm_index(op0().reg);
-                out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; for (int _i=0;_i<4;++_i) ctx->xmm[" << d << "].u32[_i] = sse_cmp_f32(ctx->xmm[" << d << "].f[_i], _s.f[_i], 4); }\n";
+                out << "    { XmmReg _s = " << read_xmm_op(x86, op1(), 16) << "; ctx->xmm[" << d << "].vu32 = sse_cmpps(ctx->xmm[" << d << "].vf, _s.vf, 4); }\n";
                 return true;
             }
             if (std::strcmp(insn.mnemonic, "cmpneqpd") == 0) {

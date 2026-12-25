@@ -33,16 +33,19 @@ std::string make_key(const std::string& dll, const std::string& func) {
 
 // Flat direct-indexed table over .text for O(1) indirect call/jump dispatch
 std::vector<BpFunc> g_text_table;
+const BpFunc* g_text_ptr = nullptr;
 uint32_t g_text_base = 0;
 uint32_t g_text_span = 0;
 
 struct ThunkRecord {
     std::string name;
+    BpFunc raw_fn = nullptr;
     ThunkHandler handler = nullptr;
 };
 
 std::mutex g_thunk_mtx;
 std::unordered_map<std::string, ThunkHandler> g_import_handlers;
+std::unordered_map<std::string, BpFunc> g_import_raw_handlers;
 std::vector<ThunkRecord> g_iat_thunks;
 std::vector<ThunkRecord> g_com_thunks;
 std::vector<ThunkRecord> g_dyn_thunks;
@@ -90,9 +93,18 @@ Dispatch& Dispatch::instance() {
     return inst;
 }
 
-void Dispatch::register_import(const std::string& dll, const std::string& func, ThunkHandler handler) {
+void Dispatch::register_import_fn(const std::string& dll, const std::string& func, ThunkHandler handler) {
     std::lock_guard<std::mutex> lk(g_thunk_mtx);
-    g_import_handlers[make_key(dll, func)] = handler;
+    std::string k = make_key(dll, func);
+    g_import_handlers[k] = std::move(handler);
+    g_import_raw_handlers.erase(k);
+}
+
+void Dispatch::register_import_raw(const std::string& dll, const std::string& func, BpFunc raw_fn) {
+    std::lock_guard<std::mutex> lk(g_thunk_mtx);
+    std::string k = make_key(dll, func);
+    g_import_raw_handlers[k] = raw_fn;
+    g_import_handlers[k] = raw_fn;
 }
 
 void Dispatch::init() {
@@ -112,6 +124,7 @@ void Dispatch::init() {
             g_text_table[va - g_text_base] = g_recomp_funcs[i].fn;
         }
     }
+    g_text_ptr = g_text_table.data();
 
     // 2. Wire all IAT slots in guest memory to synthetic 0xFE000000+idx thunks
     g_iat_thunks.clear();
@@ -124,10 +137,17 @@ void Dispatch::init() {
         std::string key = make_key(imp.dll_name, imp.func_name);
         ThunkRecord rec;
         rec.name = std::string(imp.dll_name) + "!" + imp.func_name;
-        auto it = g_import_handlers.find(key);
-        if (it != g_import_handlers.end()) {
-            rec.handler = it->second;
+        auto rit = g_import_raw_handlers.find(key);
+        if (rit != g_import_raw_handlers.end()) {
+            rec.raw_fn = rit->second;
+            rec.handler = rit->second;
             bound++;
+        } else {
+            auto it = g_import_handlers.find(key);
+            if (it != g_import_handlers.end()) {
+                rec.handler = it->second;
+                bound++;
+            }
         }
         g_iat_thunks[idx] = std::move(rec);
         mem_w32(imp.iat_va, imp.thunk_id);
@@ -136,10 +156,17 @@ void Dispatch::init() {
                  g_recomp_func_count, bound, g_recomp_import_count);
 }
 
-uint32_t Dispatch::register_com_thunk(const std::string& name, ThunkHandler handler) {
+uint32_t Dispatch::register_com_thunk_fn(const std::string& name, ThunkHandler handler) {
     std::lock_guard<std::mutex> lk(g_thunk_mtx);
     uint32_t idx = static_cast<uint32_t>(g_com_thunks.size());
-    g_com_thunks.push_back(ThunkRecord{name, handler});
+    g_com_thunks.push_back(ThunkRecord{name, nullptr, std::move(handler)});
+    return THUNK_COM_BASE + idx;
+}
+
+uint32_t Dispatch::register_com_thunk_raw(const std::string& name, BpFunc raw_fn) {
+    std::lock_guard<std::mutex> lk(g_thunk_mtx);
+    uint32_t idx = static_cast<uint32_t>(g_com_thunks.size());
+    g_com_thunks.push_back(ThunkRecord{name, raw_fn, nullptr});
     return THUNK_COM_BASE + idx;
 }
 
@@ -148,10 +175,18 @@ uint32_t Dispatch::get_or_create_proc_thunk(const std::string& dll, const std::s
     std::string key = make_key(dll, func);
     auto cit = g_dyn_cache.find(key);
     if (cit != g_dyn_cache.end()) return cit->second;
+    auto rit = g_import_raw_handlers.find(key);
+    if (rit != g_import_raw_handlers.end()) {
+        uint32_t idx = static_cast<uint32_t>(g_dyn_thunks.size());
+        g_dyn_thunks.push_back(ThunkRecord{dll + "!" + func, rit->second, nullptr});
+        uint32_t va = THUNK_DYN_BASE + idx;
+        g_dyn_cache[key] = va;
+        return va;
+    }
     auto hit = g_import_handlers.find(key);
     if (hit == g_import_handlers.end()) return 0; // Not found -> GetProcAddress returns NULL
     uint32_t idx = static_cast<uint32_t>(g_dyn_thunks.size());
-    g_dyn_thunks.push_back(ThunkRecord{dll + "!" + func, hit->second});
+    g_dyn_thunks.push_back(ThunkRecord{dll + "!" + func, nullptr, hit->second});
     uint32_t va = THUNK_DYN_BASE + idx;
     g_dyn_cache[key] = va;
     return va;
@@ -186,11 +221,12 @@ BpFunc Dispatch::lookup_func(uint32_t va) const {
     return (it != g_dyn_funcs.end()) ? it->second : nullptr;
 }
 
-void Dispatch::call_va(X86Context* ctx, uint32_t va) {
-    // 1. Recompiled game function (hot path!)
-    if (va >= g_text_base && va < g_text_base + g_text_span) {
-        BpFunc fn = g_text_table[va - g_text_base];
-        if (fn) {
+static inline void dispatch_call_fast(X86Context* ctx, uint32_t va) {
+    // 1. Recompiled game function (hottest path: single unsigned range check + raw table pointer)
+    uint32_t text_off = va - g_text_base;
+    if (__builtin_expect(text_off < g_text_span, 1)) {
+        BpFunc fn = g_text_ptr[text_off];
+        if (__builtin_expect(fn != nullptr, 1)) {
             fn(ctx);
             return;
         }
@@ -200,13 +236,16 @@ void Dispatch::call_va(X86Context* ctx, uint32_t va) {
         return;
     }
 
-    // 2. Synthetic IAT thunk
-    if (va >= THUNK_IAT_BASE && va < THUNK_IAT_BASE + g_iat_thunks.size()) {
-        const auto& rec = g_iat_thunks[va - THUNK_IAT_BASE];
+    // 2. Synthetic COM vtable method thunk (second hottest path: D3D9 render loop)
+    uint32_t com_idx = va - THUNK_COM_BASE;
+    if (__builtin_expect(com_idx < g_com_thunks.size(), 1)) {
+        const auto& rec = g_com_thunks[com_idx];
         if (__builtin_expect(g_audit_enabled, 0)) {
-            audit_log_once("IAT", rec.name, mem_r32(ctx->esp));
+            audit_log_once("COM", rec.name, mem_r32(ctx->esp));
         }
-        if (rec.handler) {
+        if (__builtin_expect(rec.raw_fn != nullptr, 1)) {
+            rec.raw_fn(ctx);
+        } else if (rec.handler) {
             rec.handler(ctx);
         } else {
             default_unimpl_import(ctx, rec.name.c_str());
@@ -214,13 +253,16 @@ void Dispatch::call_va(X86Context* ctx, uint32_t va) {
         return;
     }
 
-    // 3. Synthetic COM vtable method thunk
-    if (va >= THUNK_COM_BASE && va < THUNK_COM_BASE + g_com_thunks.size()) {
-        const auto& rec = g_com_thunks[va - THUNK_COM_BASE];
+    // 3. Synthetic IAT thunk
+    uint32_t iat_idx = va - THUNK_IAT_BASE;
+    if (iat_idx < g_iat_thunks.size()) {
+        const auto& rec = g_iat_thunks[iat_idx];
         if (__builtin_expect(g_audit_enabled, 0)) {
-            audit_log_once("COM", rec.name, mem_r32(ctx->esp));
+            audit_log_once("IAT", rec.name, mem_r32(ctx->esp));
         }
-        if (rec.handler) {
+        if (rec.raw_fn) {
+            rec.raw_fn(ctx);
+        } else if (rec.handler) {
             rec.handler(ctx);
         } else {
             default_unimpl_import(ctx, rec.name.c_str());
@@ -229,12 +271,15 @@ void Dispatch::call_va(X86Context* ctx, uint32_t va) {
     }
 
     // 4. Dynamic GetProcAddress thunk
-    if (va >= THUNK_DYN_BASE && va < THUNK_DYN_BASE + g_dyn_thunks.size()) {
-        const auto& rec = g_dyn_thunks[va - THUNK_DYN_BASE];
+    uint32_t dyn_idx = va - THUNK_DYN_BASE;
+    if (dyn_idx < g_dyn_thunks.size()) {
+        const auto& rec = g_dyn_thunks[dyn_idx];
         if (__builtin_expect(g_audit_enabled, 0)) {
             audit_log_once("DYN", rec.name, mem_r32(ctx->esp));
         }
-        if (rec.handler) {
+        if (rec.raw_fn) {
+            rec.raw_fn(ctx);
+        } else if (rec.handler) {
             rec.handler(ctx);
         } else {
             default_unimpl_import(ctx, rec.name.c_str());
@@ -271,8 +316,12 @@ void Dispatch::call_va(X86Context* ctx, uint32_t va) {
     ctx->esp += 4u;
 }
 
+void Dispatch::call_va(X86Context* ctx, uint32_t va) {
+    dispatch_call_fast(ctx, va);
+}
+
 void Dispatch::jmp_va(X86Context* ctx, uint32_t va) {
-    call_va(ctx, va);
+    dispatch_call_fast(ctx, va);
 }
 
 }  // namespace bp
@@ -280,11 +329,21 @@ void Dispatch::jmp_va(X86Context* ctx, uint32_t va) {
 extern "C" {
 
 void bp_call_indirect(X86Context* ctx, uint32_t target_va) {
-    bp::Dispatch::instance().call_va(ctx, target_va);
+    bp::dispatch_call_fast(ctx, target_va);
 }
 
 void bp_jmp_indirect(X86Context* ctx, uint32_t target_va) {
-    bp::Dispatch::instance().jmp_va(ctx, target_va);
+    bp::dispatch_call_fast(ctx, target_va);
+}
+
+void bp_sort_u64_16(uint32_t first_va, uint32_t last_va) {
+    if (last_va <= first_va) return;
+    struct Item16 { uint64_t key; uint64_t payload; };
+    auto* first = reinterpret_cast<Item16*>(g_mem + first_va);
+    auto* last  = reinterpret_cast<Item16*>(g_mem + last_va);
+    std::sort(first, last, [](const Item16& a, const Item16& b) {
+        return a.key < b.key;
+    });
 }
 
 void bp_cpuid(X86Context* ctx) {

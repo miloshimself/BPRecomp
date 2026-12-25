@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace bp {
@@ -19,10 +21,30 @@ public:
     void init();
 
     // Register a Win32/DirectX API handler by DLL + function name (case-insensitive DLL)
-    void register_import(const std::string& dll, const std::string& func, ThunkHandler handler);
+    // Automatically routes captureless lambdas / function pointers to zero-overhead BpFunc dispatch.
+    template <typename F>
+    void register_import(const std::string& dll, const std::string& func, F&& fn) {
+        if constexpr (std::is_convertible_v<std::decay_t<F>, BpFunc>) {
+            register_import_raw(dll, func, static_cast<BpFunc>(fn));
+        } else {
+            register_import_fn(dll, func, ThunkHandler(std::forward<F>(fn)));
+        }
+    }
 
     // Register a dynamic thunk (e.g. GetProcAddress or COM vtable method) and return its synthetic VA
-    uint32_t register_com_thunk(const std::string& name, ThunkHandler handler);
+    template <typename F>
+    uint32_t register_com_thunk(const std::string& name, F&& fn) {
+        if constexpr (std::is_convertible_v<std::decay_t<F>, BpFunc>) {
+            return register_com_thunk_raw(name, static_cast<BpFunc>(fn));
+        } else {
+            return register_com_thunk_fn(name, ThunkHandler(std::forward<F>(fn)));
+        }
+    }
+
+    void register_import_fn(const std::string& dll, const std::string& func, ThunkHandler handler);
+    void register_import_raw(const std::string& dll, const std::string& func, BpFunc raw_fn);
+    uint32_t register_com_thunk_fn(const std::string& name, ThunkHandler handler);
+    uint32_t register_com_thunk_raw(const std::string& name, BpFunc raw_fn);
     uint32_t get_or_create_proc_thunk(const std::string& dll, const std::string& func);
 
     // Register a statically recompiled dynamic-address function (e.g. AEMS audio modules relocated to heap)

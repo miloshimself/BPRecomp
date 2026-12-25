@@ -4,6 +4,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -11,6 +14,16 @@ extern "C" {
 
 // Flat 4 GiB guest virtual address space (host base pointer)
 extern uint8_t* g_mem;
+
+typedef float    bp_v4f   __attribute__((vector_size(16)));
+typedef double   bp_v2d   __attribute__((vector_size(16)));
+typedef uint32_t bp_v4u32 __attribute__((vector_size(16)));
+typedef int32_t  bp_v4i32 __attribute__((vector_size(16)));
+typedef uint64_t bp_v2u64 __attribute__((vector_size(16)));
+typedef uint16_t bp_v8u16 __attribute__((vector_size(16)));
+typedef int16_t  bp_v8i16 __attribute__((vector_size(16)));
+typedef uint8_t  bp_v16u8 __attribute__((vector_size(16)));
+typedef int8_t   bp_v16i8 __attribute__((vector_size(16)));
 
 typedef union {
     float    f[4];
@@ -23,6 +36,15 @@ typedef union {
     int16_t  i16[8];
     uint8_t  u8[16];
     int8_t   i8[16];
+    bp_v4f   vf;
+    bp_v2d   vd;
+    bp_v4u32 vu32;
+    bp_v4i32 vi32;
+    bp_v2u64 vu64;
+    bp_v8u16 vu16;
+    bp_v8i16 vi16;
+    bp_v16u8 vu8;
+    bp_v16i8 vi8;
 } XmmReg;
 
 typedef union {
@@ -75,6 +97,7 @@ void bp_cpuid(X86Context* ctx);
 void bp_rdtsc(X86Context* ctx);
 void bp_int(X86Context* ctx, uint32_t int_num, uint32_t va);
 void bp_unimplemented(X86Context* ctx, uint32_t va, const char* desc);
+void bp_sort_u64_16(uint32_t first_va, uint32_t last_va);
 
 // ---- Unaligned-safe flat guest memory access ----
 static inline uint8_t mem_r8(uint32_t addr) {
@@ -709,6 +732,80 @@ static inline uint64_t sse_cmp_f64(double a, double b, int pred) {
         case 7: res = (!isnan(a) && !isnan(b)); break;
     }
     return res ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
+}
+
+static inline bp_v4f sse_minps(bp_v4f a, bp_v4f b) {
+#if defined(__aarch64__)
+    return (bp_v4f)vbslq_f32(vcltq_f32((float32x4_t)a, (float32x4_t)b), (float32x4_t)a, (float32x4_t)b);
+#else
+    XmmReg ra, rb, rr; ra.vf = a; rb.vf = b;
+    for (int i = 0; i < 4; ++i) rr.f[i] = (ra.f[i] < rb.f[i]) ? ra.f[i] : rb.f[i];
+    return rr.vf;
+#endif
+}
+static inline bp_v4f sse_maxps(bp_v4f a, bp_v4f b) {
+#if defined(__aarch64__)
+    return (bp_v4f)vbslq_f32(vcgtq_f32((float32x4_t)a, (float32x4_t)b), (float32x4_t)a, (float32x4_t)b);
+#else
+    XmmReg ra, rb, rr; ra.vf = a; rb.vf = b;
+    for (int i = 0; i < 4; ++i) rr.f[i] = (ra.f[i] > rb.f[i]) ? ra.f[i] : rb.f[i];
+    return rr.vf;
+#endif
+}
+static inline bp_v2d sse_minpd(bp_v2d a, bp_v2d b) {
+#if defined(__aarch64__)
+    return (bp_v2d)vbslq_f64(vcltq_f64((float64x2_t)a, (float64x2_t)b), (float64x2_t)a, (float64x2_t)b);
+#else
+    XmmReg ra, rb, rr; ra.vd = a; rb.vd = b;
+    for (int i = 0; i < 2; ++i) rr.d[i] = (ra.d[i] < rb.d[i]) ? ra.d[i] : rb.d[i];
+    return rr.vd;
+#endif
+}
+static inline bp_v2d sse_maxpd(bp_v2d a, bp_v2d b) {
+#if defined(__aarch64__)
+    return (bp_v2d)vbslq_f64(vcgtq_f64((float64x2_t)a, (float64x2_t)b), (float64x2_t)a, (float64x2_t)b);
+#else
+    XmmReg ra, rb, rr; ra.vd = a; rb.vd = b;
+    for (int i = 0; i < 2; ++i) rr.d[i] = (ra.d[i] > rb.d[i]) ? ra.d[i] : rb.d[i];
+    return rr.vd;
+#endif
+}
+static inline bp_v4f sse_sqrtps(bp_v4f s) {
+#if defined(__aarch64__)
+    return (bp_v4f)vsqrtq_f32((float32x4_t)s);
+#else
+    XmmReg rs, rr; rs.vf = s;
+    for (int i = 0; i < 4; ++i) rr.f[i] = sqrtf(rs.f[i]);
+    return rr.vf;
+#endif
+}
+static inline bp_v4u32 sse_cmpps(bp_v4f a, bp_v4f b, int pred) {
+#if defined(__aarch64__)
+    float32x4_t va = (float32x4_t)a, vb = (float32x4_t)b;
+    switch (pred & 7) {
+        case 0: return (bp_v4u32)vceqq_f32(va, vb);
+        case 1: return (bp_v4u32)vcltq_f32(va, vb);
+        case 2: return (bp_v4u32)vcleq_f32(va, vb);
+        case 3: return (bp_v4u32)vmvnq_u32(vandq_u32(vceqq_f32(va, va), vceqq_f32(vb, vb)));
+        case 4: return (bp_v4u32)vmvnq_u32(vceqq_f32(va, vb));
+        case 5: return (bp_v4u32)vmvnq_u32(vcltq_f32(va, vb));
+        case 6: return (bp_v4u32)vmvnq_u32(vcleq_f32(va, vb));
+        default: return (bp_v4u32)vandq_u32(vceqq_f32(va, va), vceqq_f32(vb, vb));
+    }
+#else
+    XmmReg ra, rb, rr; ra.vf = a; rb.vf = b;
+    for (int i = 0; i < 4; ++i) rr.u32[i] = sse_cmp_f32(ra.f[i], rb.f[i], pred);
+    return rr.vu32;
+#endif
+}
+static inline uint32_t sse_movmskps(bp_v4u32 v) {
+#if defined(__aarch64__)
+    const uint32x4_t bit = { 1u, 2u, 4u, 8u };
+    return vaddvq_u32(vandq_u32((uint32x4_t)vshrq_n_s32((int32x4_t)v, 31), bit));
+#else
+    XmmReg rv; rv.vu32 = v;
+    return ((rv.u32[0]>>31)&1u) | (((rv.u32[1]>>31)&1u)<<1) | (((rv.u32[2]>>31)&1u)<<2) | (((rv.u32[3]>>31)&1u)<<3);
+#endif
 }
 
 // ---- Atomic helpers (ARM64 alignment-safe) ----

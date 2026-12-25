@@ -879,10 +879,13 @@ struct MetalD3D9 {
     bool ps_const_dirty = true;
     uint16_t enc_vs_const_regs = 0;
     uint16_t enc_ps_const_regs = 0;
+    __unsafe_unretained id<MTLBuffer> enc_vs_const_buf = nil;
+    __unsafe_unretained id<MTLBuffer> enc_ps_const_buf = nil;
     id<MTLTexture> enc_ps_tex[16] = {};
     id<MTLSamplerState> enc_ps_smp[16] = {};
     id<MTLBuffer> enc_vb[4] = {};
     uint32_t enc_vb_off[4] = {};
+    bool cur_ds_is_d16 = false;
 
     // Direct cached shared_ptr handles for zero-map-lookup draw loop
     std::shared_ptr<CompiledShaderObj> cur_vs_obj;
@@ -1183,6 +1186,8 @@ struct MetalD3D9 {
         ps_const_dirty = true;
         enc_vs_const_regs = 0;
         enc_ps_const_regs = 0;
+        enc_vs_const_buf = nil;
+        enc_ps_const_buf = nil;
         for (int i = 0; i < 16; ++i) {
             enc_ps_tex[i] = nil;
             enc_ps_smp[i] = nil;
@@ -1206,6 +1211,7 @@ struct MetalD3D9 {
     // Ring buffer for transient UP / fan-index / dynamic uploads (64 MiB x 3 shared ring)
     static constexpr uint32_t RING_SIZE = 64u * 1024u * 1024u;
     id<MTLBuffer> ring_buf[3] = {nil, nil, nil};
+    uint8_t* ring_ptr[3] = {nullptr, nullptr, nullptr};
     uint32_t ring_frame = 0;
     uint32_t ring_off = 0;
     dispatch_semaphore_t frame_sema = nullptr;
@@ -1468,6 +1474,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
 
         for (int i = 0; i < 3; ++i) {
             ring_buf[i] = [dev newBufferWithLength:RING_SIZE options:MTLResourceStorageModeShared];
+            ring_ptr[i] = ring_buf[i] ? static_cast<uint8_t*>(ring_buf[i].contents) : nullptr;
         }
         // 3 frames in flight: current frame + 2 queued; waited on outside g.mtx after Present commits
         frame_sema = dispatch_semaphore_create(2);
@@ -1479,14 +1486,15 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         return true;
     }
 
-    uint32_t ring_alloc(const void* data, uint32_t size, id<MTLBuffer> __strong & out_buf) {
+    uint32_t ring_alloc(const void* data, uint32_t size, __unsafe_unretained id<MTLBuffer>& out_buf) {
         uint32_t aligned = (ring_off + 15u) & ~15u;
         if (aligned + size > RING_SIZE) {
             aligned = 0;
         }
         out_buf = ring_buf[ring_frame];
-        if (out_buf && data && size > 0) {
-            std::memcpy(static_cast<uint8_t*>(out_buf.contents) + aligned, data, size);
+        uint8_t* base = ring_ptr[ring_frame];
+        if (base && data && size > 0) {
+            std::memcpy(base + aligned, data, size);
         }
         ring_off = aligned + size;
         return aligned;
@@ -2249,7 +2257,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             cached_pso_inst_mask = inst_mask;
             pso_dirty = false;
         }
-        id<MTLRenderPipelineState> pso = cached_pso;
+        __unsafe_unretained id<MTLRenderPipelineState> pso = cached_pso;
         if (!pso) return false;
         if (pso != enc_pso) {
             [enc setRenderPipelineState:pso];
@@ -2261,9 +2269,10 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             cached_ds = get_depth_stencil_state();
             ds_dirty = false;
         }
-        if (cached_ds != enc_ds) {
-            [enc setDepthStencilState:cached_ds];
-            enc_ds = cached_ds;
+        __unsafe_unretained id<MTLDepthStencilState> ds = cached_ds;
+        if (ds != enc_ds) {
+            [enc setDepthStencilState:ds];
+            enc_ds = ds;
             perf_win_ds_binds++;
         }
 
@@ -2288,18 +2297,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         float db = 0.0f, sb = 0.0f;
         std::memcpy(&db, &rs[195], 4);
         std::memcpy(&sb, &rs[175], 4);
-        float scaled_db = 0.0f;
-        if (db != 0.0f) {
-            float db_scale = 16777215.0f;
-            if (auto ds_s = get_surface(cur_ds_va)) {
-                auto dit = textures.find(ds_s->tex_id);
-                if (dit != textures.end() && dit->second->mtl_tex &&
-                    dit->second->mtl_tex.pixelFormat == MTLPixelFormatDepth16Unorm) {
-                    db_scale = 65535.0f;
-                }
-            }
-            scaled_db = db * db_scale;
-        }
+        float scaled_db = (db != 0.0f) ? (db * (cur_ds_is_d16 ? 65535.0f : 16777215.0f)) : 0.0f;
         if (!enc_bias_valid || scaled_db != enc_depth_bias || sb != enc_slope_bias) {
             [enc setDepthBias:scaled_db slopeScale:sb clamp:0.0f];
             enc_depth_bias = scaled_db;
@@ -2348,12 +2346,17 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         }
 
         // Upload ONLY the active VS float4 constant range (and skip completely when unchanged!)
-        id<MTLBuffer> cbuf = nil;
+        __unsafe_unretained id<MTLBuffer> cbuf = nil;
         uint16_t vs_regs = vs_c ? vs_c->max_const_reg : 16u;
         if (vs_const_dirty || vs_regs > enc_vs_const_regs) {
             uint32_t vs_bytes = static_cast<uint32_t>(vs_regs) * 16u;
             uint32_t coff = ring_alloc(vs_const_f, vs_bytes, cbuf);
-            [enc setVertexBuffer:cbuf offset:coff atIndex:0];
+            if (cbuf == enc_vs_const_buf) {
+                [enc setVertexBufferOffset:coff atIndex:0];
+            } else {
+                [enc setVertexBuffer:cbuf offset:coff atIndex:0];
+                enc_vs_const_buf = cbuf;
+            }
             vs_const_dirty = false;
             enc_vs_const_regs = vs_regs;
             perf_win_const_bytes += vs_bytes;
@@ -2381,7 +2384,12 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         if (ps_const_dirty || ps_regs > enc_ps_const_regs) {
             uint32_t ps_bytes = static_cast<uint32_t>(ps_regs) * 16u;
             uint32_t coff = ring_alloc(ps_const_f, ps_bytes, cbuf);
-            [enc setFragmentBuffer:cbuf offset:coff atIndex:0];
+            if (cbuf == enc_ps_const_buf) {
+                [enc setFragmentBufferOffset:coff atIndex:0];
+            } else {
+                [enc setFragmentBuffer:cbuf offset:coff atIndex:0];
+                enc_ps_const_buf = cbuf;
+            }
             ps_const_dirty = false;
             enc_ps_const_regs = ps_regs;
             perf_win_const_bytes += ps_bytes;
@@ -2390,7 +2398,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             perf_win_const_skips++;
         }
 
-        // Bind PS textures & samplers (zero map lookups, only bind when changed!) and build shadow_sampler_mask
+        // Bind PS textures & samplers (zero map lookups, zero ARC churn, only bind when changed!) and build shadow_sampler_mask
         uint32_t shadow_mask = 0;
         uint32_t smask = ps_c ? ps_c->tr.sampler_mask : 0u;
         uint32_t m = smask;
@@ -2398,7 +2406,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             int s = __builtin_ctz(m);
             m &= (m - 1u);
             const auto& t = cur_tex_obj[s];
-            id<MTLTexture> mt = (t && t->mtl_tex) ? t->mtl_tex : nil;
+            __unsafe_unretained id<MTLTexture> mt = (t && t->mtl_tex) ? t->mtl_tex : nil;
             auto expected = ps_c->tr.sampler_kinds[s];
             bool is_depth_tex = false;
             if (!mt ||
@@ -2425,7 +2433,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             if (!cached_smp[s][di]) {
                 cached_smp[s][di] = get_sampler_state(s, is_depth_tex);
             }
-            id<MTLSamplerState> smp = cached_smp[s][di];
+            __unsafe_unretained id<MTLSamplerState> smp = cached_smp[s][di];
             if (smp != enc_ps_smp[s]) {
                 [enc setFragmentSamplerState:smp atIndex:s];
                 enc_ps_smp[s] = smp;
@@ -2438,7 +2446,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             int s = __builtin_ctz(vsmask);
             vsmask &= (vsmask - 1u);
             const auto& t = cur_tex_obj[s];
-            id<MTLTexture> mt = (t && t->mtl_tex) ? t->mtl_tex : dummy_tex2d;
+            __unsafe_unretained id<MTLTexture> mt = (t && t->mtl_tex) ? t->mtl_tex : dummy_tex2d;
             [enc setVertexTexture:mt atIndex:s];
             [enc setVertexSamplerState:get_sampler_state(s) atIndex:s];
         }
@@ -2463,17 +2471,20 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             ps_state_dirty = false;
         }
 
-        // Bind bound vertex buffers (slots 8..11, zero map lookups!) unless UP draw overrides slot 8
+        // Bind bound vertex buffers (slots 8..11, zero map lookups, zero ARC churn!) unless UP draw overrides slot 8
         if (up_stride == 0) {
             for (int s = 0; s < 4; ++s) {
                 const auto& vb = cur_vb_obj[s];
                 if (!vb || !vb->mtl_buf) continue;
                 vb->dynamic_bound = true;
-                id<MTLBuffer> mb = vb->mtl_buf;
+                __unsafe_unretained id<MTLBuffer> mb = vb->mtl_buf;
                 uint32_t off = streams[s].offset;
-                if (mb != enc_vb[s] || off != enc_vb_off[s]) {
+                if (mb != enc_vb[s]) {
                     [enc setVertexBuffer:mb offset:off atIndex:8 + s];
                     enc_vb[s] = mb;
+                    enc_vb_off[s] = off;
+                } else if (off != enc_vb_off[s]) {
+                    [enc setVertexBufferOffset:off atIndex:8 + s];
                     enc_vb_off[s] = off;
                 }
             }
@@ -3139,8 +3150,8 @@ void build_all_vtables() {
     auto& d = Dispatch::instance();
     if (m.vt_d3d9 != 0) return;
 
-    auto th = [&](const char* name, ThunkHandler fn) {
-        return d.register_com_thunk(name, fn);
+    auto th = [&](const char* name, auto&& fn) {
+        return d.register_com_thunk(name, std::forward<decltype(fn)>(fn));
     };
 
     // ---- ID3DXBuffer (5 slots) ----
@@ -4501,6 +4512,14 @@ void build_all_vtables() {
             if (g.cur_ds_va != ds) {
                 g.end_render_pass();
                 g.cur_ds_va = ds;
+                g.cur_ds_is_d16 = false;
+                if (auto ds_s = g.get_surface(ds)) {
+                    auto dit = g.textures.find(ds_s->tex_id);
+                    if (dit != g.textures.end() && dit->second->mtl_tex &&
+                        dit->second->mtl_tex.pixelFormat == MTLPixelFormatDepth16Unorm) {
+                        g.cur_ds_is_d16 = true;
+                    }
+                }
                 g.pso_dirty = true;
             }
             ret_stdcall(c, 2, S_OK_VAL);
@@ -4705,10 +4724,11 @@ void build_all_vtables() {
 
         vt[57] = th("Dev::SetRenderState", [](X86Context* c) {
             uint32_t st = stack_arg(c, 1), val = stack_arg(c, 2);
-            auto& g = g_d3d(); std::lock_guard<std::mutex> lk(g.mtx);
+            auto& g = g_d3d();
             if (st < 256 && g.rs[st] != val) {
                 if (st == 194 && ((val != 0) != (g.rs[194] != 0))) {
                     // Switching D3DRS_SRGBWRITEENABLE switches the color attachment pixel format view
+                    std::lock_guard<std::mutex> lk(g.mtx);
                     g.end_render_pass();
                     g.pso_dirty = true;
                 }
@@ -4747,8 +4767,9 @@ void build_all_vtables() {
         });
         vt[65] = th("Dev::SetTexture", [](X86Context* c) {
             uint32_t st = stack_arg(c, 1), tex = stack_arg(c, 2);
-            auto& g = g_d3d(); std::lock_guard<std::mutex> lk(g.mtx);
+            auto& g = g_d3d();
             if (st < 16 && g.cur_tex_va[st] != tex) {
+                std::lock_guard<std::mutex> lk(g.mtx);
                 g.cur_tex_va[st] = tex;
                 g.cur_tex_obj[st] = g.get_texture(tex);
             }
@@ -4763,7 +4784,7 @@ void build_all_vtables() {
         });
         vt[69] = th("Dev::SetSamplerState", [](X86Context* c) {
             uint32_t s = stack_arg(c, 1), t = stack_arg(c, 2), v = stack_arg(c, 3);
-            auto& g = g_d3d(); std::lock_guard<std::mutex> lk(g.mtx);
+            auto& g = g_d3d();
             if (s < 16 && t < 16 && g.ss[s][t] != v) {
                 g.ss[s][t] = v;
                 if (t == 8) g.ps_state_dirty = true;
@@ -4821,7 +4842,7 @@ void build_all_vtables() {
                             g.scratch_fan_idx[i * 3 + 1] = start_v + i + 1;
                             g.scratch_fan_idx[i * 3 + 2] = start_v + i + 2;
                         }
-                        id<MTLBuffer> ibuf = nil;
+                        __unsafe_unretained id<MTLBuffer> ibuf = nil;
                         uint32_t ioff = g.ring_alloc(g.scratch_fan_idx.data(), static_cast<uint32_t>(g.scratch_fan_idx.size() * 4u), ibuf);
                         [g.enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:pcnt * 3u
                                            indexType:MTLIndexTypeUInt32 indexBuffer:ibuf indexBufferOffset:ioff
@@ -4865,7 +4886,7 @@ void build_all_vtables() {
                             g.scratch_fan_idx[k * 3 + 1] = rd_idx(k + 1);
                             g.scratch_fan_idx[k * 3 + 2] = rd_idx(k + 2);
                         }
-                        id<MTLBuffer> tbuf = nil;
+                        __unsafe_unretained id<MTLBuffer> tbuf = nil;
                         uint32_t toff = g.ring_alloc(g.scratch_fan_idx.data(), static_cast<uint32_t>(g.scratch_fan_idx.size() * 4u), tbuf);
                         [g.enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:pcnt * 3u
                                            indexType:MTLIndexTypeUInt32 indexBuffer:tbuf indexBufferOffset:toff
@@ -4895,7 +4916,7 @@ void build_all_vtables() {
                     uint32_t vcnt = (pt == 6) ? (pcnt + 2u) : 0u;
                     MTLPrimitiveType mpt = MTLPrimitiveTypeTriangle;
                     if (pt == 6 || MetalD3D9::d3d_prim_to_mtl(pt, pcnt, mpt, vcnt)) {
-                        id<MTLBuffer> vbuf = nil;
+                        __unsafe_unretained id<MTLBuffer> vbuf = nil;
                         uint32_t voff = g.ring_alloc(g_mem + vdata, vcnt * stride, vbuf);
                         [g.enc setVertexBuffer:vbuf offset:voff atIndex:8];
                         g.enc_vb[0] = nil;
@@ -4904,7 +4925,7 @@ void build_all_vtables() {
                             for (uint32_t i = 0; i < pcnt; ++i) {
                                 idx[i * 3 + 0] = 0; idx[i * 3 + 1] = static_cast<uint16_t>(i + 1); idx[i * 3 + 2] = static_cast<uint16_t>(i + 2);
                             }
-                            id<MTLBuffer> ibuf = nil;
+                            __unsafe_unretained id<MTLBuffer> ibuf = nil;
                             uint32_t ioff = g.ring_alloc(idx.data(), static_cast<uint32_t>(idx.size() * 2u), ibuf);
                             [g.enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:pcnt * 3u
                                                indexType:MTLIndexTypeUInt16 indexBuffer:ibuf indexBufferOffset:ioff];
@@ -4929,7 +4950,7 @@ void build_all_vtables() {
                 uint32_t total_verts = std::max(1u, min_v + num_v);
                 if (pt == 6 && g.prepare_draw(stride, inst)) {
                     if (g.inspect_active) g.inspect_log_draw("DIPUP", pt, pcnt, inst);
-                    id<MTLBuffer> vbuf = nil, ibuf = nil;
+                    __unsafe_unretained id<MTLBuffer> vbuf = nil, ibuf = nil;
                     uint32_t voff = g.ring_alloc(g_mem + vdata, total_verts * stride, vbuf);
                     std::vector<uint32_t> tri(pcnt * 3u);
                     auto rd_idx = [&](uint32_t pos) -> uint32_t {
@@ -4950,7 +4971,7 @@ void build_all_vtables() {
                     MTLPrimitiveType mpt; uint32_t icnt = 0;
                     if (MetalD3D9::d3d_prim_to_mtl(pt, pcnt, mpt, icnt) && g.prepare_draw(stride, inst)) {
                         if (g.inspect_active) g.inspect_log_draw("DIPUP", pt, pcnt, inst);
-                        id<MTLBuffer> vbuf = nil, ibuf = nil;
+                        __unsafe_unretained id<MTLBuffer> vbuf = nil, ibuf = nil;
                         uint32_t voff = g.ring_alloc(g_mem + vdata, total_verts * stride, vbuf);
                         uint32_t ioff = g.ring_alloc(g_mem + idata, icnt * (is32 ? 4u : 2u), ibuf);
                         [g.enc setVertexBuffer:vbuf offset:voff atIndex:8];

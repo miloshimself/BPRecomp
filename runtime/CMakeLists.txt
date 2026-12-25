@@ -4,14 +4,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/generated/sources.cmake")
 
     if(EXISTS "${CMAKE_SOURCE_DIR}/generated/recomp_aems.c")
         list(APPEND BP_GENERATED_SOURCES "${CMAKE_SOURCE_DIR}/generated/recomp_aems.c")
-        set_source_files_properties("${CMAKE_SOURCE_DIR}/generated/recomp_aems.c" PROPERTIES COMPILE_FLAGS "-O3")
     endif()
-    # Profiled hot game chunks: audio DSP/mixer, render/dispatch, physics/jobs, CRT
-    foreach(_hot_chunk recomp_064.c recomp_073.c recomp_085.c recomp_086.c recomp_087.c recomp_088.c recomp_092.c recomp_100.c)
-        if(EXISTS "${CMAKE_SOURCE_DIR}/generated/${_hot_chunk}")
-            set_source_files_properties("${CMAKE_SOURCE_DIR}/generated/${_hot_chunk}" PROPERTIES COMPILE_FLAGS "-O3")
-        endif()
-    endforeach()
 
     add_library(bp_game_recomp STATIC ${BP_GENERATED_SOURCES})
     target_include_directories(bp_game_recomp PUBLIC
@@ -19,7 +12,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/generated/sources.cmake")
         "${CMAKE_SOURCE_DIR}/generated"
     )
     target_compile_options(bp_game_recomp PRIVATE
-        -O2
+        -O3
         -Wno-unused-label
         -Wno-unused-variable
         -Wno-parentheses-equality
