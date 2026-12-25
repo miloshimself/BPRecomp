@@ -95,7 +95,7 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
                 out << "    ctx->xmm[" << xmm_index(op0().reg) << "].u32[0] = ctx->xmm[" << xmm_index(op1().reg) << "].u32[0];\n";
             } else if (op0().type == X86_OP_REG) {
                 int d = xmm_index(op0().reg);
-                out << "    ctx->xmm[" << d << "] = (XmmReg){ .u32 = { mem_r32(" << mem_addr(x86, op1().mem) << "), 0u, 0u, 0u } };\n";
+                out << "    ctx->xmm[" << d << "].vu32 = (bp_v4u32){ mem_r32(" << mem_addr(x86, op1().mem) << "), 0u, 0u, 0u };\n";
             } else {
                 out << "    mem_w32(" << mem_addr(x86, op0().mem) << ", ctx->xmm[" << xmm_index(op1().reg) << "].u32[0]);\n";
             }
@@ -107,7 +107,7 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
                 out << "    ctx->xmm[" << xmm_index(op0().reg) << "].u64[0] = ctx->xmm[" << xmm_index(op1().reg) << "].u64[0];\n";
             } else if (op0().type == X86_OP_REG) {
                 int d = xmm_index(op0().reg);
-                out << "    ctx->xmm[" << d << "] = (XmmReg){ .u64 = { mem_r64(" << mem_addr(x86, op1().mem) << "), 0ULL } };\n";
+                out << "    ctx->xmm[" << d << "].vu64 = (bp_v2u64){ mem_r64(" << mem_addr(x86, op1().mem) << "), 0ULL };\n";
             } else {
                 out << "    mem_w64(" << mem_addr(x86, op0().mem) << ", ctx->xmm[" << xmm_index(op1().reg) << "].u64[0]);\n";
             }
@@ -138,7 +138,7 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
 
         case X86_INS_MOVD: {
             if (is_xmm(op0())) {
-                out << "    ctx->xmm[" << xmm_index(op0().reg) << "] = (XmmReg){ .u32 = { " << read_op(x86, op1(), 4) << ", 0u, 0u, 0u } };\n";
+                out << "    ctx->xmm[" << xmm_index(op0().reg) << "].vu32 = (bp_v4u32){ " << read_op(x86, op1(), 4) << ", 0u, 0u, 0u };\n";
             } else if (is_xmm(op1())) {
                 out << "    " << write_op(x86, op0(), "ctx->xmm[" + std::to_string(xmm_index(op1().reg)) + "].u32[0]", 4) << ";\n";
             } else if (is_mm(op0())) {
@@ -150,9 +150,9 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
         }
         case X86_INS_MOVQ: case X86_INS_MOVNTQ: {
             if (is_xmm(op0()) && is_xmm(op1())) {
-                out << "    ctx->xmm[" << xmm_index(op0().reg) << "] = (XmmReg){ .u64 = { ctx->xmm[" << xmm_index(op1().reg) << "].u64[0], 0ULL } };\n";
+                out << "    ctx->xmm[" << xmm_index(op0().reg) << "].vu64 = (bp_v2u64){ ctx->xmm[" << xmm_index(op1().reg) << "].u64[0], 0ULL };\n";
             } else if (is_xmm(op0())) {
-                out << "    ctx->xmm[" << xmm_index(op0().reg) << "] = (XmmReg){ .u64 = { mem_r64(" << mem_addr(x86, op1().mem) << "), 0ULL } };\n";
+                out << "    ctx->xmm[" << xmm_index(op0().reg) << "].vu64 = (bp_v2u64){ mem_r64(" << mem_addr(x86, op1().mem) << "), 0ULL };\n";
             } else if (is_xmm(op1())) {
                 out << "    mem_w64(" << mem_addr(x86, op0().mem) << ", ctx->xmm[" << xmm_index(op1().reg) << "].u64[0]);\n";
             } else if (is_mm(op0())) {
@@ -166,7 +166,7 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
             out << "    ctx->mm[" << mm_index(op0().reg) << "].u64 = ctx->xmm[" << xmm_index(op1().reg) << "].u64[0];\n";
             return true;
         case X86_INS_MOVQ2DQ:
-            out << "    ctx->xmm[" << xmm_index(op0().reg) << "] = (XmmReg){ .u64 = { ctx->mm[" << mm_index(op1().reg) << "].u64, 0ULL } };\n";
+            out << "    ctx->xmm[" << xmm_index(op0().reg) << "].vu64 = (bp_v2u64){ ctx->mm[" << mm_index(op1().reg) << "].u64, 0ULL };\n";
             return true;
 
         // ---- Packed/Scalar Float Arithmetic ----

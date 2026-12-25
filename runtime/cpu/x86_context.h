@@ -99,80 +99,100 @@ void bp_int(X86Context* ctx, uint32_t int_num, uint32_t va);
 void bp_unimplemented(X86Context* ctx, uint32_t va, const char* desc);
 void bp_sort_u64_16(uint32_t first_va, uint32_t last_va);
 
-// ---- Unaligned-safe flat guest memory access ----
-static inline uint8_t mem_r8(uint32_t addr) {
-    return g_mem[addr];
+// ---- Unaligned-safe flat guest memory access (base-parameterized for restrict no-alias codegen) ----
+static inline uint8_t mem_r8_b(const uint8_t* __restrict m, uint32_t addr) {
+    return m[addr];
 }
-static inline uint16_t mem_r16(uint32_t addr) {
+static inline uint16_t mem_r16_b(const uint8_t* __restrict m, uint32_t addr) {
     uint16_t v;
-    memcpy(&v, g_mem + addr, 2);
+    memcpy(&v, m + addr, 2);
     return v;
 }
-static inline uint32_t mem_r32(uint32_t addr) {
+static inline uint32_t mem_r32_b(const uint8_t* __restrict m, uint32_t addr) {
     uint32_t v;
-    memcpy(&v, g_mem + addr, 4);
+    memcpy(&v, m + addr, 4);
     return v;
 }
-static inline uint64_t mem_r64(uint32_t addr) {
+static inline uint64_t mem_r64_b(const uint8_t* __restrict m, uint32_t addr) {
     uint64_t v;
-    memcpy(&v, g_mem + addr, 8);
+    memcpy(&v, m + addr, 8);
     return v;
 }
-static inline XmmReg mem_r128(uint32_t addr) {
+static inline XmmReg mem_r128_b(const uint8_t* __restrict m, uint32_t addr) {
     XmmReg v;
-    memcpy(&v, g_mem + addr, 16);
+    memcpy(&v, m + addr, 16);
     return v;
 }
-static inline float mem_rf32(uint32_t addr) {
+static inline float mem_rf32_b(const uint8_t* __restrict m, uint32_t addr) {
     float v;
-    memcpy(&v, g_mem + addr, 4);
+    memcpy(&v, m + addr, 4);
     return v;
 }
-static inline double mem_rf64(uint32_t addr) {
+static inline double mem_rf64_b(const uint8_t* __restrict m, uint32_t addr) {
     double v;
-    memcpy(&v, g_mem + addr, 8);
+    memcpy(&v, m + addr, 8);
     return v;
 }
-static inline void mem_w8(uint32_t addr, uint8_t v) {
-    g_mem[addr] = v;
+static inline void mem_w8_b(uint8_t* __restrict m, uint32_t addr, uint8_t v) {
+    m[addr] = v;
 }
-static inline void mem_w16(uint32_t addr, uint16_t v) {
-    memcpy(g_mem + addr, &v, 2);
+static inline void mem_w16_b(uint8_t* __restrict m, uint32_t addr, uint16_t v) {
+    memcpy(m + addr, &v, 2);
 }
-static inline void mem_w32(uint32_t addr, uint32_t v) {
-    memcpy(g_mem + addr, &v, 4);
+static inline void mem_w32_b(uint8_t* __restrict m, uint32_t addr, uint32_t v) {
+    memcpy(m + addr, &v, 4);
 }
-static inline void mem_w64(uint32_t addr, uint64_t v) {
-    memcpy(g_mem + addr, &v, 8);
+static inline void mem_w64_b(uint8_t* __restrict m, uint32_t addr, uint64_t v) {
+    memcpy(m + addr, &v, 8);
 }
-static inline void mem_w128(uint32_t addr, XmmReg v) {
-    memcpy(g_mem + addr, &v, 16);
+static inline void mem_w128_b(uint8_t* __restrict m, uint32_t addr, XmmReg v) {
+    memcpy(m + addr, &v, 16);
 }
-static inline void mem_wf32(uint32_t addr, float v) {
-    memcpy(g_mem + addr, &v, 4);
+static inline void mem_wf32_b(uint8_t* __restrict m, uint32_t addr, float v) {
+    memcpy(m + addr, &v, 4);
 }
-static inline void mem_wf64(uint32_t addr, double v) {
-    memcpy(g_mem + addr, &v, 8);
+static inline void mem_wf64_b(uint8_t* __restrict m, uint32_t addr, double v) {
+    memcpy(m + addr, &v, 8);
 }
 
-static inline void push32(X86Context* ctx, uint32_t v) {
+static inline void push32_b(X86Context* __restrict ctx, uint8_t* __restrict m, uint32_t v) {
     ctx->esp -= 4u;
-    mem_w32(ctx->esp, v);
+    mem_w32_b(m, ctx->esp, v);
 }
-static inline uint32_t pop32(X86Context* ctx) {
-    uint32_t v = mem_r32(ctx->esp);
+static inline uint32_t pop32_b(X86Context* __restrict ctx, const uint8_t* __restrict m) {
+    uint32_t v = mem_r32_b(m, ctx->esp);
     ctx->esp += 4u;
     return v;
 }
-static inline void push16(X86Context* ctx, uint16_t v) {
+static inline void push16_b(X86Context* __restrict ctx, uint8_t* __restrict m, uint16_t v) {
     ctx->esp -= 2u;
-    mem_w16(ctx->esp, v);
+    mem_w16_b(m, ctx->esp, v);
 }
-static inline uint16_t pop16(X86Context* ctx) {
-    uint16_t v = mem_r16(ctx->esp);
+static inline uint16_t pop16_b(X86Context* __restrict ctx, const uint8_t* __restrict m) {
+    uint16_t v = mem_r16_b(m, ctx->esp);
     ctx->esp += 2u;
     return v;
 }
+
+static inline uint8_t  mem_r8(uint32_t addr)   { return mem_r8_b(g_mem, addr); }
+static inline uint16_t mem_r16(uint32_t addr)  { return mem_r16_b(g_mem, addr); }
+static inline uint32_t mem_r32(uint32_t addr)  { return mem_r32_b(g_mem, addr); }
+static inline uint64_t mem_r64(uint32_t addr)  { return mem_r64_b(g_mem, addr); }
+static inline XmmReg   mem_r128(uint32_t addr) { return mem_r128_b(g_mem, addr); }
+static inline float    mem_rf32(uint32_t addr) { return mem_rf32_b(g_mem, addr); }
+static inline double   mem_rf64(uint32_t addr) { return mem_rf64_b(g_mem, addr); }
+static inline void mem_w8(uint32_t addr, uint8_t v)    { mem_w8_b(g_mem, addr, v); }
+static inline void mem_w16(uint32_t addr, uint16_t v)  { mem_w16_b(g_mem, addr, v); }
+static inline void mem_w32(uint32_t addr, uint32_t v)  { mem_w32_b(g_mem, addr, v); }
+static inline void mem_w64(uint32_t addr, uint64_t v)  { mem_w64_b(g_mem, addr, v); }
+static inline void mem_w128(uint32_t addr, XmmReg v)   { mem_w128_b(g_mem, addr, v); }
+static inline void mem_wf32(uint32_t addr, float v)    { mem_wf32_b(g_mem, addr, v); }
+static inline void mem_wf64(uint32_t addr, double v)   { mem_wf64_b(g_mem, addr, v); }
+
+static inline void     push32(X86Context* ctx, uint32_t v) { push32_b(ctx, g_mem, v); }
+static inline uint32_t pop32(X86Context* ctx)              { return pop32_b(ctx, g_mem); }
+static inline void     push16(X86Context* ctx, uint16_t v) { push16_b(ctx, g_mem, v); }
+static inline uint16_t pop16(X86Context* ctx)              { return pop16_b(ctx, g_mem); }
 
 // ---- Sub-register accessors ----
 #define REG_LO8(r)      ((uint8_t)((r) & 0xFFu))
@@ -182,12 +202,9 @@ static inline uint16_t pop16(X86Context* ctx) {
 #define SET_HI8(r, v)   ((r) = ((r) & 0xFFFF00FFu) | (((uint32_t)(uint8_t)(v)) << 8))
 #define SET_16(r, v)    ((r) = ((r) & 0xFFFF0000u) | ((uint32_t)(uint16_t)(v)))
 
-// ---- Parity lookup ----
+// ---- Parity lookup (4-insn bitmask) ----
 static inline uint8_t bp_parity8(uint8_t v) {
-    v ^= v >> 4;
-    v ^= v >> 2;
-    v ^= v >> 1;
-    return (~v) & 1u;
+    return (uint8_t)((0x9669u >> ((v ^ (v >> 4)) & 0xFu)) & 1u);
 }
 
 static inline uint32_t bp_pack_eflags(const X86Context* ctx) {
@@ -318,14 +335,14 @@ static inline uint32_t alu_dec32(X86Context* c, uint32_t a) {
     return r;
 }
 
-// Shifts & Rotates
+// Shifts & Rotates (AF is architecturally undefined after shifts -> zeroing enables dead-flag elimination)
 static inline uint8_t alu_shl8(X86Context* c, uint8_t v, uint8_t cnt) {
     cnt &= 31u;
     if (!cnt) return v;
     c->cf = (cnt <= 8u) ? ((v >> (8u - cnt)) & 1u) : 0;
     uint8_t r = (cnt < 8u) ? (uint8_t)(v << cnt) : 0;
     c->of = ((r >> 7) & 1u) ^ c->cf;
-    c->zf = (r == 0); c->sf = (r >> 7) & 1u; c->pf = bp_parity8(r);
+    c->af = 0; c->zf = (r == 0); c->sf = (r >> 7) & 1u; c->pf = bp_parity8(r);
     return r;
 }
 static inline uint16_t alu_shl16(X86Context* c, uint16_t v, uint8_t cnt) {
@@ -334,7 +351,7 @@ static inline uint16_t alu_shl16(X86Context* c, uint16_t v, uint8_t cnt) {
     c->cf = (cnt <= 16u) ? ((v >> (16u - cnt)) & 1u) : 0;
     uint16_t r = (cnt < 16u) ? (uint16_t)(v << cnt) : 0;
     c->of = ((r >> 15) & 1u) ^ c->cf;
-    c->zf = (r == 0); c->sf = (r >> 15) & 1u; c->pf = bp_parity8((uint8_t)r);
+    c->af = 0; c->zf = (r == 0); c->sf = (r >> 15) & 1u; c->pf = bp_parity8((uint8_t)r);
     return r;
 }
 static inline uint32_t alu_shl32(X86Context* c, uint32_t v, uint8_t cnt) {
@@ -343,7 +360,7 @@ static inline uint32_t alu_shl32(X86Context* c, uint32_t v, uint8_t cnt) {
     c->cf = (v >> (32u - cnt)) & 1u;
     uint32_t r = v << cnt;
     c->of = ((r >> 31) & 1u) ^ c->cf;
-    c->zf = (r == 0); c->sf = (r >> 31) & 1u; c->pf = bp_parity8((uint8_t)r);
+    c->af = 0; c->zf = (r == 0); c->sf = (r >> 31) & 1u; c->pf = bp_parity8((uint8_t)r);
     return r;
 }
 static inline uint8_t alu_shr8(X86Context* c, uint8_t v, uint8_t cnt) {
@@ -352,7 +369,7 @@ static inline uint8_t alu_shr8(X86Context* c, uint8_t v, uint8_t cnt) {
     c->cf = (cnt <= 8u) ? ((v >> (cnt - 1u)) & 1u) : 0;
     uint8_t r = (cnt < 8u) ? (uint8_t)(v >> cnt) : 0;
     c->of = (v >> 7) & 1u;
-    c->zf = (r == 0); c->sf = (r >> 7) & 1u; c->pf = bp_parity8(r);
+    c->af = 0; c->zf = (r == 0); c->sf = (r >> 7) & 1u; c->pf = bp_parity8(r);
     return r;
 }
 static inline uint16_t alu_shr16(X86Context* c, uint16_t v, uint8_t cnt) {
@@ -361,7 +378,7 @@ static inline uint16_t alu_shr16(X86Context* c, uint16_t v, uint8_t cnt) {
     c->cf = (cnt <= 16u) ? ((v >> (cnt - 1u)) & 1u) : 0;
     uint16_t r = (cnt < 16u) ? (uint16_t)(v >> cnt) : 0;
     c->of = (v >> 15) & 1u;
-    c->zf = (r == 0); c->sf = (r >> 15) & 1u; c->pf = bp_parity8((uint8_t)r);
+    c->af = 0; c->zf = (r == 0); c->sf = (r >> 15) & 1u; c->pf = bp_parity8((uint8_t)r);
     return r;
 }
 static inline uint32_t alu_shr32(X86Context* c, uint32_t v, uint8_t cnt) {
@@ -370,7 +387,7 @@ static inline uint32_t alu_shr32(X86Context* c, uint32_t v, uint8_t cnt) {
     c->cf = (v >> (cnt - 1u)) & 1u;
     uint32_t r = v >> cnt;
     c->of = (v >> 31) & 1u;
-    c->zf = (r == 0); c->sf = (r >> 31) & 1u; c->pf = bp_parity8((uint8_t)r);
+    c->af = 0; c->zf = (r == 0); c->sf = (r >> 31) & 1u; c->pf = bp_parity8((uint8_t)r);
     return r;
 }
 static inline uint8_t alu_sar8(X86Context* c, uint8_t v, uint8_t cnt) {
@@ -379,7 +396,7 @@ static inline uint8_t alu_sar8(X86Context* c, uint8_t v, uint8_t cnt) {
     int8_t sv = (int8_t)v;
     c->cf = (cnt < 8u) ? (uint8_t)((sv >> (cnt - 1u)) & 1) : (uint8_t)(sv < 0);
     uint8_t r = (cnt < 8u) ? (uint8_t)(sv >> cnt) : (uint8_t)(sv < 0 ? 0xFFu : 0u);
-    c->of = 0; c->zf = (r == 0); c->sf = (r >> 7) & 1u; c->pf = bp_parity8(r);
+    c->of = 0; c->af = 0; c->zf = (r == 0); c->sf = (r >> 7) & 1u; c->pf = bp_parity8(r);
     return r;
 }
 static inline uint16_t alu_sar16(X86Context* c, uint16_t v, uint8_t cnt) {
@@ -388,7 +405,7 @@ static inline uint16_t alu_sar16(X86Context* c, uint16_t v, uint8_t cnt) {
     int16_t sv = (int16_t)v;
     c->cf = (cnt < 16u) ? (uint8_t)((sv >> (cnt - 1u)) & 1) : (uint8_t)(sv < 0);
     uint16_t r = (cnt < 16u) ? (uint16_t)(sv >> cnt) : (uint16_t)(sv < 0 ? 0xFFFFu : 0u);
-    c->of = 0; c->zf = (r == 0); c->sf = (r >> 15) & 1u; c->pf = bp_parity8((uint8_t)r);
+    c->of = 0; c->af = 0; c->zf = (r == 0); c->sf = (r >> 15) & 1u; c->pf = bp_parity8((uint8_t)r);
     return r;
 }
 static inline uint32_t alu_sar32(X86Context* c, uint32_t v, uint8_t cnt) {
@@ -397,7 +414,7 @@ static inline uint32_t alu_sar32(X86Context* c, uint32_t v, uint8_t cnt) {
     int32_t sv = (int32_t)v;
     c->cf = (uint8_t)((sv >> (cnt - 1u)) & 1);
     uint32_t r = (uint32_t)(sv >> cnt);
-    c->of = 0; c->zf = (r == 0); c->sf = (r >> 31) & 1u; c->pf = bp_parity8((uint8_t)r);
+    c->of = 0; c->af = 0; c->zf = (r == 0); c->sf = (r >> 31) & 1u; c->pf = bp_parity8((uint8_t)r);
     return r;
 }
 

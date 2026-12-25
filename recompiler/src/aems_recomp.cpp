@@ -204,6 +204,7 @@ int main(int argc, char** argv) {
     bp::Lifter lifter(pe, cfg);
     std::ostringstream out;
     out << "// Auto-generated statically recompiled AEMS audio DSP modules (24 functions)\n";
+    out << "#define BP_RECOMP_CHUNK 1\n";
     out << "#include \"recomp_funcs.h\"\n";
     out << "#include <stddef.h>\n";
     out << "#include <stdint.h>\n\n";

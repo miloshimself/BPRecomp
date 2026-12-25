@@ -5083,7 +5083,9 @@ void build_all_vtables() {
                 auto& g = g_d3d();
                 void* dst = g.vs_const_f + reg * 4;
                 const void* src = g_mem + pdata;
-                if (std::memcmp(dst, src, n * 16u) != 0) {
+                if (g.vs_const_dirty) {
+                    std::memcpy(dst, src, n * 16u);
+                } else if (std::memcmp(dst, src, n * 16u) != 0) {
                     std::memcpy(dst, src, n * 16u);
                     g.vs_const_dirty = true;
                 }
@@ -5209,7 +5211,9 @@ void build_all_vtables() {
                 auto& g = g_d3d();
                 void* dst = g.ps_const_f + reg * 4;
                 const void* src = g_mem + pdata;
-                if (std::memcmp(dst, src, n * 16u) != 0) {
+                if (g.ps_const_dirty) {
+                    std::memcpy(dst, src, n * 16u);
+                } else if (std::memcmp(dst, src, n * 16u) != 0) {
                     std::memcpy(dst, src, n * 16u);
                     g.ps_const_dirty = true;
                 }
