@@ -50,7 +50,7 @@ constexpr uint32_t D3DERR_INVALIDCALL     = 0x8876086Cu;
 constexpr uint32_t D3DERR_NOTAVAILABLE    = 0x8876086Au;
 constexpr uint32_t D3DERR_NOTFOUND        = 0x88760866u;
 
-constexpr uint32_t BP_SHADER_MAGIC        = 0x36485042u; // "BPH6" ([[point_size]]/D3DRS_POINTSIZE + D3DSAMP_MIPMAPLODBIAS + gather() PCF + [[invariant]])
+constexpr uint32_t BP_SHADER_MAGIC        = 0x37485042u; // "BPH7" (two-pass c-reg + point_sprite/PSIZE + gather(sp.s) + UNORM8 alpha test + hlsl_pow)
 
 // D3DFORMAT values
 constexpr uint32_t D3DFMT_R8G8B8          = 20;
@@ -629,7 +629,7 @@ struct TextureObj {
         uint32_t size = 0;
         bool locked = false;
         bool read_only = false;
-        bool has_cpu_data = false;
+        bool from_rt_readback = false;
         bool has_rect = false;
         uint32_t rx = 0, ry = 0, rw = 0, rh = 0;
     };
@@ -1248,6 +1248,7 @@ struct MetalD3D9 {
     uint32_t ring_off = 0;
     dispatch_semaphore_t frame_sema = nullptr;
     bool frame_sema_acquired = false;
+    bool active_pass_has_ds = false;
     uint32_t active_rt_w = 1280;
     uint32_t active_rt_h = 720;
     std::vector<std::pair<std::shared_ptr<BufferObj>, id<MTLBuffer>>> retired_bufs;
@@ -1551,6 +1552,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             enc = nil;
         }
         pass_active = false;
+        active_pass_has_ds = false;
         reset_encoder_state();
     }
 
@@ -1770,6 +1772,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         }
 
         auto ds = get_surface(cur_ds_va);
+        bool attached_ds = false;
         if (ds && textures.count(ds->tex_id)) {
             auto dt = textures[ds->tex_id];
             // Only attach DS if no color RT is bound OR DS is at least as large as RT0
@@ -1791,6 +1794,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
                 }
                 if (!has_any_att) { rt_w = ds->width; rt_h = ds->height; }
                 has_any_att = true;
+                attached_ds = true;
             }
         }
 
@@ -1800,6 +1804,8 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         enc = [cmd_buf renderCommandEncoderWithDescriptor:rpd];
         if (!enc) return false;
         pass_active = true;
+        if (active_pass_has_ds != attached_ds) pso_dirty = true;
+        active_pass_has_ds = attached_ds;
         active_rt_w = rt_w;
         active_rt_h = rt_h;
         reset_encoder_state();
@@ -2051,9 +2057,11 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
                 k.rt_fmt[i] = static_cast<uint16_t>(att_tex.pixelFormat);
             }
         }
-        auto ds = get_surface(cur_ds_va);
-        if (ds && textures.count(ds->tex_id) && textures[ds->tex_id]->mtl_tex) {
-            k.ds_fmt = static_cast<uint16_t>(textures[ds->tex_id]->mtl_tex.pixelFormat);
+        if (active_pass_has_ds) {
+            auto ds = get_surface(cur_ds_va);
+            if (ds && textures.count(ds->tex_id) && textures[ds->tex_id]->mtl_tex) {
+                k.ds_fmt = static_cast<uint16_t>(textures[ds->tex_id]->mtl_tex.pixelFormat);
+            }
         }
         k.blend_en   = rs[27] ? 1 : 0;
         k.src_blend  = static_cast<uint8_t>(rs[19] ? rs[19] : 2);
@@ -2088,7 +2096,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             for (const auto& e : vdecl->elems) {
                 if (e.stream >= 4) continue;
                 int attr = d3d_usage_to_metal_attr(e.usage, e.usage_index);
-                if (attr < 0 || attr > 16) continue;
+                if (attr < 0 || attr > 17) continue;
                 vd.attributes[attr].format = d3d_decl_type(e.type);
                 vd.attributes[attr].offset = e.offset;
                 vd.attributes[attr].bufferIndex = 8 + e.stream;
@@ -2212,9 +2220,11 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
                 k.rt_fmt[i] = static_cast<uint16_t>(att_tex.pixelFormat);
             }
         }
-        auto ds = get_surface(cur_ds_va);
-        if (ds && textures.count(ds->tex_id) && textures[ds->tex_id]->mtl_tex) {
-            k.ds_fmt = static_cast<uint16_t>(textures[ds->tex_id]->mtl_tex.pixelFormat);
+        if (active_pass_has_ds) {
+            auto ds = get_surface(cur_ds_va);
+            if (ds && textures.count(ds->tex_id) && textures[ds->tex_id]->mtl_tex) {
+                k.ds_fmt = static_cast<uint16_t>(textures[ds->tex_id]->mtl_tex.pixelFormat);
+            }
         }
         k.clear_color = clear_col ? 1 : 0;
         auto it = clear_psos.find(k);
@@ -2611,11 +2621,15 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             if (it == t->staging.end() || !it->second.guest_va) return;
             auto& st = it->second;
             st.locked = false;
-            if (st.read_only) {
+            // Only skip upload for genuine read-only locks of GetRenderTargetData readback surfaces.
+            // Burnout Paradise passes D3DLOCK_NOSYSLOCK | D3DLOCK_READONLY (0x810) when populating
+            // UI/frontend DXT5 textures (e.g. loading screen / APT atlases) and writes pixels anyway!
+            if (st.read_only && st.from_rt_readback) {
                 st.read_only = false;
                 return;
             }
-            st.has_cpu_data = true;
+            st.read_only = false;
+            st.from_rt_readback = false;
 
             uint32_t w = std::max(1u, t->width >> level);
             uint32_t h = std::max(1u, t->height >> level);
@@ -4683,7 +4697,7 @@ void build_all_vtables() {
                                 }
                                 if (dst_st.guest_va && dst_st.size >= bpi) {
                                     std::memcpy(g_mem + dst_st.guest_va, rb.contents, bpi);
-                                    dst_st.has_cpu_data = true;
+                                    dst_st.from_rt_readback = true;
                                 }
                             }
                         }
