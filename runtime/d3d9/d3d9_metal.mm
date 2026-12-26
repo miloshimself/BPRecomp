@@ -1696,8 +1696,9 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         return t->srgb_view ? t->srgb_view : t->mtl_tex;
     }
 
-    id<MTLTexture> get_sample_texture(const std::shared_ptr<TextureObj>& t, bool srgb_read) {
-        if (!t || !t->mtl_tex) return nil;
+    const id<MTLTexture>& get_sample_texture_slow(const std::shared_ptr<TextureObj>& t, bool srgb_read) {
+        static const id<MTLTexture> kNilTex = nil;
+        if (!t || !t->mtl_tex) return kNilTex;
         if (srgb_read) {
             if (t->srgb_sample_view) return t->srgb_sample_view;
             MTLPixelFormat sf = srgb_view_format_for(t->mtl_tex.pixelFormat);
@@ -1732,6 +1733,13 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             }
         }
         return t->mtl_tex;
+    }
+
+    inline const id<MTLTexture>& get_sample_texture(const std::shared_ptr<TextureObj>& t, bool srgb_read) {
+        static const id<MTLTexture> kNilTex = nil;
+        if (!t || !t->mtl_tex) return kNilTex;
+        if (__builtin_expect(!srgb_read && !t->needs_swizzle_view, 1)) return t->mtl_tex;
+        return get_sample_texture_slow(t, srgb_read);
     }
 
     bool begin_render_pass_if_needed() {
@@ -2510,7 +2518,9 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
                 mt = (expected == bp::d3d9::SamplerKind::TexCube) ? dummy_texcube
                    : (expected == bp::d3d9::SamplerKind::Tex3D ? dummy_tex3d : dummy_tex2d);
             } else if (t) {
-                t->bound_in_flight.store(true, std::memory_order_relaxed);
+                if (!t->bound_in_flight.load(std::memory_order_relaxed)) {
+                    t->bound_in_flight.store(true, std::memory_order_relaxed);
+                }
                 if (t->is_depth) {
                     // D3DFMT_INTZ returns raw depth even on tex2Dproj (never triggers hardware shadow PCF)
                     if (t->d3d_fmt != D3DFMT_INTZ) shadow_mask |= (1u << s);
