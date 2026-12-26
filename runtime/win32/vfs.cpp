@@ -59,7 +59,7 @@ void VFS::init(const std::string& game_root, const std::string& save_root) {
     fs::create_directories(save_root_ + "/Criterion Games/Burnout Paradise/Save", ec);
 
     // Auto-invalidate outdated persistent ShaderCache blobs when transpiler format version changes
-    static constexpr const char* kShaderCacheVersion = "BPH7";
+    static constexpr const char* kShaderCacheVersion = "BPH8";
     fs::path marker = fs::path(save_root_) / ".shader_cache_version";
     std::string cur_ver;
     {

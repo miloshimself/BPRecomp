@@ -1385,9 +1385,9 @@ inline float4 hlsl_pack4(int4   v) { return float4(v); }
 
 struct BpVsState {
     float point_size;
-    uint _pad0;
-    uint _pad1;
-    uint _pad2;
+    float half_pix_x;   // +1.0f / vp_w (D3D9 integer pixel center -> Metal half-integer center)
+    float half_pix_y;   // -1.0f / vp_h
+    uint _pad;
 };
 
 struct BpPsState {
@@ -2545,6 +2545,9 @@ TranspileResult transpile_hlsl_to_msl(
         if (!has_explicit_psize) {
             msl << "    _out._psize = _vs_state.point_size;\n";
         }
+        // D3D9 pixel centers are at integer (0,0), Metal pixel centers are at (0.5,0.5):
+        // shift clip-space XY by (+w/vp_w, -w/vp_h) so D3D9 half-texel offsets map 1:1 to Metal texel centers.
+        msl << "    _out._pos.xy += float2(_vs_state.half_pix_x, _vs_state.half_pix_y) * _out._pos.w;\n";
         msl << "    return _out;\n";
     } else {
         msl << "    BpPsOut _out{};\n";

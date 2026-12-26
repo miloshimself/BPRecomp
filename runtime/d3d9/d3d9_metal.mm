@@ -50,7 +50,7 @@ constexpr uint32_t D3DERR_INVALIDCALL     = 0x8876086Cu;
 constexpr uint32_t D3DERR_NOTAVAILABLE    = 0x8876086Au;
 constexpr uint32_t D3DERR_NOTFOUND        = 0x88760866u;
 
-constexpr uint32_t BP_SHADER_MAGIC        = 0x37485042u; // "BPH7" (two-pass c-reg + point_sprite/PSIZE + gather(sp.s) + UNORM8 alpha test + hlsl_pow)
+constexpr uint32_t BP_SHADER_MAGIC        = 0x38485042u; // "BPH8" (+ D3D9 half-pixel center compensation in BpVsState)
 
 // D3DFORMAT values
 constexpr uint32_t D3DFMT_R8G8B8          = 20;
@@ -871,7 +871,7 @@ void start_shader_cache_prewarm(id<MTLDevice> mtl_dev) {
                 queued++;
             }
             if (queued > 0) {
-                std::fprintf(stderr, "[D3D9/Metal] Pre-warmed %u unique cached BPH7 shaders on background compiler threads\n", queued);
+                std::fprintf(stderr, "[D3D9/Metal] Pre-warmed %u unique cached BPH8 shaders on background compiler threads\n", queued);
             }
         }
     }).detach();
@@ -1297,6 +1297,8 @@ struct MetalD3D9 {
     MTLScissorRect enc_scissor = {0, 0, 0, 0};
     bool enc_scissor_valid = false;
     float enc_point_size = -1.0f;
+    float enc_half_pix_x = 0.0f;
+    float enc_half_pix_y = 0.0f;
     PsState enc_ps_state{};
     bool enc_ps_state_valid = false;
     bool ps_state_dirty = true;
@@ -1622,6 +1624,8 @@ struct MetalD3D9 {
         enc_winding_set = false;
         enc_scissor_valid = false;
         enc_point_size = -1.0f;
+        enc_half_pix_x = 0.0f;
+        enc_half_pix_y = 0.0f;
         enc_ps_state_valid = false;
         ps_state_dirty = true;
         vs_const_dirty = true;
@@ -1663,6 +1667,8 @@ struct MetalD3D9 {
     uint8_t active_rt_mask = 0;
     uint32_t active_rt_w = 1280;
     uint32_t active_rt_h = 720;
+    float active_vp_w = 1280.0f;
+    float active_vp_h = 720.0f;
     std::vector<std::pair<std::shared_ptr<BufferObj>, id<MTLBuffer>>> retired_bufs;
     std::vector<std::shared_ptr<BufferObj>> retired_buf_objs;
     std::vector<std::shared_ptr<TextureObj>> retired_tex_objs;
@@ -1789,7 +1795,7 @@ struct MetalD3D9 {
         if (@available(macOS 11.0, *)) {
             std::string sr = VFS::instance().save_root();
             if (!sr.empty()) {
-                binary_archive_path = sr + "/MetalPipelineCache_BPH7.bin";
+                binary_archive_path = sr + "/MetalPipelineCache_BPH8.bin";
                 NSError* aerr = nil;
                 id<MTLBinaryArchive> arch = nil;
                 std::error_code ec;
@@ -1814,7 +1820,7 @@ struct MetalD3D9 {
             }
         }
 
-        // Kick off background pre-compilation of all cached BPH7 shaders immediately
+        // Kick off background pre-compilation of all cached BPH8 shaders immediately
         start_shader_cache_prewarm(dev);
 
         // Compile built-in blit & fallback shaders
@@ -2455,6 +2461,8 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         mvp.height  = std::max<double>(1.0, std::min<double>(vp.h ? vp.h : rt_h, rt_h - mvp.originY));
         mvp.znear   = vp.minz;
         mvp.zfar    = vp.maxz;
+        active_vp_w = static_cast<float>(mvp.width);
+        active_vp_h = static_cast<float>(mvp.height);
         [enc setViewport:mvp];
 
         if (rs[174]) {
@@ -3183,18 +3191,22 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             perf_win_const_skips++;
         }
 
-        // Upload BpVsState (D3DRS_POINTSIZE, guarding vendor A2M0/A2M1/ATOC FourCCs) only when changed
+        // Upload BpVsState (D3DRS_POINTSIZE + D3D9 half-pixel center offset) only when changed
         uint32_t ps_bits = rs[154];
         float ps_val = 1.0f;
         if (ps_bits != 0x304D3241u && ps_bits != 0x314D3241u && ps_bits != 0x434F5441u) {
             std::memcpy(&ps_val, &ps_bits, 4);
             if (!std::isfinite(ps_val) || ps_val <= 0.0f || ps_val > 64.0f) ps_val = 1.0f;
         }
-        if (ps_val != enc_point_size) {
-            struct VsState { float point_size; uint32_t pad0; uint32_t pad1; uint32_t pad2; };
-            VsState vst{ps_val, 0, 0, 0};
+        float hx = (active_vp_w > 0.0f) ? (1.0f / active_vp_w) : 0.0f;
+        float hy = (active_vp_h > 0.0f) ? (-1.0f / active_vp_h) : 0.0f;
+        if (ps_val != enc_point_size || hx != enc_half_pix_x || hy != enc_half_pix_y) {
+            struct VsState { float point_size; float half_pix_x; float half_pix_y; uint32_t pad; };
+            VsState vst{ps_val, hx, hy, 0};
             [enc setVertexBytes:&vst length:sizeof(vst) atIndex:1];
             enc_point_size = ps_val;
+            enc_half_pix_x = hx;
+            enc_half_pix_y = hy;
         }
 
         // Upload ONLY the active PS float4 constant range (and skip completely when unchanged!)
@@ -6105,6 +6117,8 @@ void build_all_vtables() {
                     double oy = std::min<double>(g.vp.y, g.active_rt_h);
                     double ow = std::max<double>(1.0, std::min<double>(g.vp.w ? g.vp.w : g.active_rt_w, g.active_rt_w - ox));
                     double oh = std::max<double>(1.0, std::min<double>(g.vp.h ? g.vp.h : g.active_rt_h, g.active_rt_h - oy));
+                    g.active_vp_w = static_cast<float>(ow);
+                    g.active_vp_h = static_cast<float>(oh);
                     MTLViewport mvp{ox, oy, ow, oh, g.vp.minz, g.vp.maxz};
                     [g.enc setViewport:mvp];
                 }
