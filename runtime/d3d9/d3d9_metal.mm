@@ -2397,6 +2397,14 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
                                        srgb_to_linear_channel(cc.green),
                                        srgb_to_linear_channel(cc.blue),
                                        cc.alpha);
+            } else if (pending_clear_color && att_tex.pixelFormat == MTLPixelFormatR32Float &&
+                       cc.red > 0.995 && cc.red < 0.999) {
+                // Burnout clears the MSAA R32F depth copy to 0xFEFEFEFE (254/255 = 0.996078)
+                // to avoid frac(1.0) == 0.0, which falls just below SSAO's `if (z > 0.999)`
+                // sky early-out and causes dark blurry halos around overhead cables and thin
+                // sky silhouettes when MSAA + SSAO are both enabled. Promoting 0xFE/255 to
+                // 0.9995 preserves frac(z) == z while restoring the intended sky early-out.
+                cc = MTLClearColorMake(0.9995, 0.9995, 0.9995, 1.0);
             }
             rpd.colorAttachments[i].clearColor = cc;
             rpd.colorAttachments[i].storeAction = MTLStoreActionStore;
