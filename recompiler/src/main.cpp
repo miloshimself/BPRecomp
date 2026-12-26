@@ -44,6 +44,24 @@ int main(int argc, char** argv) {
               << "  Imports: " << pe.imports().size()
               << "  Exports: " << pe.exports().size() << "\n";
 
+    if (!pe.is_in_text(pe.entry_point_va())) {
+        std::string entry_sec = "unknown";
+        for (const auto& sec : pe.sections()) {
+            if (sec.contains_va(pe.entry_point_va())) {
+                entry_sec = sec.name;
+                break;
+            }
+        }
+        std::cerr << "ERROR: EntryPoint 0x" << std::hex << std::uppercase << pe.entry_point_va()
+                  << std::dec << std::nouppercase << " is in section '" << entry_sec
+                  << "', not .text.\n"
+                  << "This executable appears to be DRM-wrapped (for example, the Steam edition's .bind wrapper),\n"
+                  << "which BPRecomp does not support. An unwrapped 32-bit PC v1.1.0.0 executable is required.\n";
+        if (!analyze_only) {
+            return 1;
+        }
+    }
+
     bp::CFGAnalyzer cfg(pe);
     if (!cfg.analyze()) {
         std::cerr << "CFG analysis failed\n";

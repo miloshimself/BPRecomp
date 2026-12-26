@@ -25,7 +25,7 @@
 >
 > This repository contains **only** the original x86-to-C static recompiler, HLSL-to-Metal shader transpiler, and native macOS runtime/HLE layer. **No copyrighted game assets, original executables, shaders, audio, video, or binaries from *Burnout Paradise: The Ultimate Box* are included.**
 >
-> To build and play, you **must** supply your own legally owned Windows PC copy of ***Burnout Paradise: The Ultimate Box* (PC v1.1.0.0, 32-bit)**. *(Burnout Paradise Remastered 64-bit is not supported.)*
+> To build and play, you **must** supply your own legally owned Windows PC copy of ***Burnout Paradise: The Ultimate Box* (PC v1.1.0.0, 32-bit)** with an **unwrapped (DRM-free)** `BurnoutParadise.exe` whose PE entry point lies inside `.text`. *(DRM-wrapped builds such as the Steam edition's `.bind` SteamStub wrapper, SecuROM-packed binaries, and Burnout Paradise Remastered 64-bit are not supported.)*
 
 ---
 
@@ -52,7 +52,7 @@ From our testing on Apple Silicon (macOS 14+), **most of the game is working and
 ### Requirements
 - **Mac with Apple Silicon** (M1 / M2 / M3 / M4 series) running **macOS 14.0 (Sonoma) or later**
 - **Xcode Command Line Tools** (`xcode-select --install`) and **[Homebrew](https://brew.sh)**
-- Your own legally owned PC copy of ***Burnout Paradise: The Ultimate Box* (v1.1.0.0)**
+- Your own legally owned PC copy of ***Burnout Paradise: The Ultimate Box* (v1.1.0.0, unwrapped 32-bit `.exe`)** — DRM-wrapped builds (including the Steam `.bind` wrapper) and *Remastered* (64-bit) are not supported
 
 ### Install in One Step
 

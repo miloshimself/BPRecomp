@@ -291,7 +291,17 @@ for i in range(num_sec):
 if text_start == 0:
     sys.stderr.write(
         "ERROR: Could not find an unencrypted .text code section in BurnoutParadise.exe.\n"
-        "Your executable may be DRM-packed/encrypted. BPRecomp requires an unpacked PC v1.1.0.0 executable.\n"
+        "Your executable may be DRM-packed/encrypted. BPRecomp requires an unwrapped PC v1.1.0.0 executable.\n"
+    )
+    sys.exit(1)
+
+entry_va = img_base + struct.unpack_from("<I", data, pe_off + 40)[0]
+if not (text_start <= entry_va < text_end):
+    entry_sec = next((n for n, s, e, _, _ in sections if s <= entry_va < e), "unknown")
+    sys.stderr.write(
+        f"ERROR: The entry point (0x{entry_va:08X}) is in section '{entry_sec}', not .text.\n"
+        "This executable appears to be DRM-wrapped (for example, the Steam edition's .bind wrapper),\n"
+        "which BPRecomp does not support. An unwrapped 32-bit PC v1.1.0.0 executable is required.\n"
     )
     sys.exit(1)
 

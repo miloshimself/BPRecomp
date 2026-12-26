@@ -30,8 +30,8 @@ This guide covers every way to install, configure, and troubleshoot **BPRecomp**
 | **Processor** | Apple Silicon (M1 / M2 / M3 / M4 series) | ARM64 native; Intel Macs are not currently supported |
 | **Operating System** | macOS 14.0 (Sonoma) or later | Metal 3 + modern AVFoundation/CoreAudio APIs |
 | **Build Tools** | Xcode Command Line Tools + Homebrew | `cmake`, `sdl3`, `capstone`, `git` |
-| **Game Edition** | *Burnout Paradise: The Ultimate Box* (PC **v1.1.0.0**, 32-bit) | Must contain an unpacked 32-bit `BurnoutParadise.exe` plus `SHADERS.BNDL`, `SOUND/`, `VEHICLES/`, `GUIAPT/`, etc. |
-| **Not Supported** | *Burnout Paradise Remastered* (64-bit), PC v1.0.0.0, DRM-packed `.exe` | `install.sh` detects and reports these upfront before compiling |
+| **Game Edition** | *Burnout Paradise: The Ultimate Box* (PC **v1.1.0.0**, 32-bit) | Must contain an **unwrapped (DRM-free)** 32-bit `BurnoutParadise.exe` whose PE entry point is in `.text`, plus `SHADERS.BNDL`, `SOUND/`, `VEHICLES/`, `GUIAPT/`, etc. |
+| **Not Supported** | *Burnout Paradise Remastered* (64-bit), PC v1.0.0.0, DRM-wrapped `.exe` (including the Steam `.bind` SteamStub edition and SecuROM-packed builds) | `install.sh` and `bp_recomp` detect and reject these upfront before compiling |
 
 ---
 
@@ -244,7 +244,8 @@ All user-writable data is stored natively in macOS Application Support:
 | Symptom / Error | Cause | Fix |
 |---|---|---|
 | `This executable is 64-bit (likely Burnout Paradise Remastered)` | You pointed the installer to *Burnout Paradise Remastered* | BPRecomp requires the original 32-bit *Burnout Paradise: The Ultimate Box* (PC v1.1.0.0) |
-| `BurnoutParadise.exe does not match the expected PC v1.1.0.0 binary layout` | Older PC v1.0.0.0 patch or DRM-encrypted/packed executable | Update your PC copy to v1.1.0.0 and ensure the executable is unpacked |
+| `The entry point (0x...) is in section '.bind', not .text` | DRM-wrapped executable (such as the Steam edition's SteamStub `.bind` wrapper or a SecuROM wrapper) | BPRecomp only supports an unwrapped (DRM-free) 32-bit PC v1.1.0.0 `BurnoutParadise.exe` with its entry point inside `.text`; it does not include DRM-bypass logic |
+| `BurnoutParadise.exe does not match the expected PC v1.1.0.0 binary layout` | Older PC v1.0.0.0 patch or DRM-encrypted/packed executable | Update your PC copy to v1.1.0.0 and ensure the executable is unwrapped |
 | `Missing required subdirectories: SOUND, VEHICLES, GUIAPT` | Incomplete folder or wrong subfolder selected | Select the root PC installation directory containing `BurnoutParadise.exe` and asset folders |
 | `Homebrew was not found` | Homebrew is not installed or not initialized | Install Homebrew from [brew.sh](https://brew.sh), then re-run `install.sh` |
 | `Xcode Command Line Tools are required` | Apple's `clang` toolchain is not installed | Complete the macOS popup triggered by `xcode-select --install`, then re-run `install.sh` |
