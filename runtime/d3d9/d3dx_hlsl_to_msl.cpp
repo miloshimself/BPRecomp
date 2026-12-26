@@ -88,7 +88,7 @@ class Preprocessor {
 public:
     explicit Preprocessor(const std::vector<std::pair<std::string, std::string>>& init_macros) {
         for (const auto& [k, v] : init_macros) {
-            if (!k.empty()) macros_[k] = MacroDef{false, {}, v.empty() ? "1" : v};
+            if (!k.empty()) macros_[k] = MacroDef{false, {}, v};
         }
     }
 
@@ -857,13 +857,57 @@ private:
     int parse_const_array_size() {
         if (peek().text != "[") return 0;
         next(); // '['
-        int sz = 0;
-        if (peek().kind == TokKind::Number) {
-            sz = std::atoi(next().text.c_str());
+        if (peek().text == "]") {
+            next();
+            return -1; // unsized array `[]`
         }
-        while (!eof() && peek().text != "]") next();
-        if (peek().text == "]") next();
-        return sz > 0 ? sz : 1;
+        std::vector<Token> expr;
+        int depth = 1;
+        while (!eof() && depth > 0) {
+            if (peek().text == "[") depth++;
+            else if (peek().text == "]") { depth--; if (depth == 0) { next(); break; } }
+            expr.push_back(next());
+        }
+        struct ArrEval {
+            const std::vector<Token>& v;
+            size_t p = 0;
+            int64_t parse_add() {
+                int64_t x = parse_mul();
+                while (p < v.size() && (v[p].text == "+" || v[p].text == "-")) {
+                    bool add = (v[p++].text == "+");
+                    int64_t r = parse_mul();
+                    x = add ? (x + r) : (x - r);
+                }
+                return x;
+            }
+            int64_t parse_mul() {
+                int64_t x = parse_unary();
+                while (p < v.size() && (v[p].text == "*" || v[p].text == "/")) {
+                    bool mul = (v[p++].text == "*");
+                    int64_t r = parse_unary();
+                    x = mul ? (x * r) : (r ? (x / r) : 0);
+                }
+                return x;
+            }
+            int64_t parse_unary() {
+                if (p < v.size() && v[p].text == "-") { ++p; return -parse_unary(); }
+                if (p < v.size() && v[p].text == "+") { ++p; return parse_unary(); }
+                if (p < v.size() && v[p].text == "(") {
+                    ++p;
+                    int64_t x = parse_add();
+                    if (p < v.size() && v[p].text == ")") ++p;
+                    return x;
+                }
+                if (p < v.size() && v[p].kind == TokKind::Number) {
+                    return std::strtoll(v[p++].text.c_str(), nullptr, 0);
+                }
+                if (p < v.size()) ++p;
+                return 0;
+            }
+        };
+        ArrEval ev{expr, 0};
+        int64_t sz = ev.parse_add();
+        return sz > 0 ? static_cast<int>(sz) : 1;
     }
 
     StructDef parse_struct() {
@@ -1058,6 +1102,7 @@ struct hlsl_float3x3 {
     hlsl_float3x3(float3 a, float3 b, float3 c) : r{a, b, c} {}
     hlsl_float3x3(hlsl_float4x4 m) : r{m.r[0].xyz, m.r[1].xyz, m.r[2].xyz} {}
     hlsl_float3x3(hlsl_float3x4 m) : r{m.r[0].xyz, m.r[1].xyz, m.r[2].xyz} {}
+    hlsl_float3x3(hlsl_float4x3 m) : r{m.r[0], m.r[1], m.r[2]} {}
     float3 operator[](int i) const { return r[i]; }
     float3& operator[](int i) { return r[i]; }
 };
@@ -1087,6 +1132,7 @@ inline hlsl_float2x2 hlsl_load_f2x2(constant float4* c, int reg) {
 
 inline hlsl_float3x3 hlsl_cast_f3x3(hlsl_float4x4 m) { return hlsl_float3x3(m); }
 inline hlsl_float3x3 hlsl_cast_f3x3(hlsl_float3x4 m) { return hlsl_float3x3(m); }
+inline hlsl_float3x3 hlsl_cast_f3x3(hlsl_float4x3 m) { return hlsl_float3x3(m); }
 inline hlsl_float3x3 hlsl_cast_f3x3(hlsl_float3x3 m) { return m; }
 inline hlsl_float3x3 hlsl_make_f3x3(float3 a, float3 b, float3 c) { return hlsl_float3x3(a, b, c); }
 inline hlsl_float4x4 hlsl_make_f4x4(float4 a, float4 b, float4 c, float4 d) { return hlsl_float4x4(a, b, c, d); }
@@ -1171,6 +1217,9 @@ inline float3 hlsl_mul(hlsl_float3x3 m, float3 v) {
 }
 inline float3 hlsl_mul(float4 v, hlsl_float4x3 m) {
     return v.x * m.r[0] + v.y * m.r[1] + v.z * m.r[2] + v.w * m.r[3];
+}
+inline float4 hlsl_mul(hlsl_float4x3 m, float3 v) {
+    return float4(dot(m.r[0], v), dot(m.r[1], v), dot(m.r[2], v), dot(m.r[3], v));
 }
 inline float3 hlsl_mul(hlsl_float3x4 m, float4 v) {
     return float3(dot(m.r[0], v), dot(m.r[1], v), dot(m.r[2], v));
@@ -1303,6 +1352,26 @@ inline float4 hlsl_lit(float n_dot_l, float n_dot_h, float m) {
     float s = (n_dot_l > 0.0f && n_dot_h > 0.0f) ? hlsl_pow(n_dot_h, m) : 0.0f;
     return float4(1.0f, d, s, 1.0f);
 }
+
+inline float  hlsl_rcp(float  x) { return 1.0f / x; }
+inline float2 hlsl_rcp(float2 x) { return 1.0f / x; }
+inline float3 hlsl_rcp(float3 x) { return 1.0f / x; }
+inline float4 hlsl_rcp(float4 x) { return 1.0f / x; }
+
+inline float  hlsl_mad(float  a, float  b, float  c) { return fma(a, b, c); }
+inline float2 hlsl_mad(float2 a, float2 b, float2 c) { return fma(a, b, c); }
+inline float3 hlsl_mad(float3 a, float3 b, float3 c) { return fma(a, b, c); }
+inline float4 hlsl_mad(float4 a, float4 b, float4 c) { return fma(a, b, c); }
+
+inline float  hlsl_degrees(float  x) { return x * 57.29577951308232f; }
+inline float2 hlsl_degrees(float2 x) { return x * 57.29577951308232f; }
+inline float3 hlsl_degrees(float3 x) { return x * 57.29577951308232f; }
+inline float4 hlsl_degrees(float4 x) { return x * 57.29577951308232f; }
+
+inline float  hlsl_radians(float  x) { return x * 0.017453292519943295f; }
+inline float2 hlsl_radians(float2 x) { return x * 0.017453292519943295f; }
+inline float3 hlsl_radians(float3 x) { return x * 0.017453292519943295f; }
+inline float4 hlsl_radians(float4 x) { return x * 0.017453292519943295f; }
 
 inline float  hlsl_widen1(float4 v) { return v.x; }
 inline float2 hlsl_widen2(float4 v) { return v.xy; }
@@ -1534,38 +1603,41 @@ std::string rewrite_tokens_to_msl(
                 i += 3; // now pointing at start of expr
                 if (toks[i].text == "(") {
                     int d = 0;
+                    std::vector<Token> sub;
                     do {
                         if (toks[i].text == "(") d++;
                         else if (toks[i].text == ")") d--;
-                        std::string tt = toks[i].text;
-                        bool is_mem = (i > 0 && toks[i - 1].text == ".");
-                        if (!is_mem && toks[i].kind == TokKind::Ident && global_members.count(tt) && !locals.count(tt)) {
-                            out << "_g." << tt;
-                        } else {
-                            out << map_type_to_msl(tt);
-                        }
+                        sub.push_back(toks[i]);
                         if (d > 0) ++i;
                     } while (i < n && d > 0);
+                    out << rewrite_tokens_to_msl(sub, global_members, global_types, helper_funcs, struct_names, var_types);
                 } else {
-                    std::string tt = toks[i].text;
-                    if (toks[i].kind == TokKind::Ident && global_members.count(tt) && !locals.count(tt)) out << "_g." << tt;
-                    else out << tt;
-                    while (i + 1 < n && (toks[i + 1].text == "." || toks[i + 1].text == "[")) {
+                    std::vector<Token> sub;
+                    sub.push_back(toks[i]);
+                    while (i + 1 < n && (toks[i + 1].text == "." || toks[i + 1].text == "[" || toks[i + 1].text == "(")) {
                         ++i;
-                        out << toks[i].text;
-                        if (toks[i].text == "[") {
-                            int d = 1;
-                            while (i + 1 < n && d > 0) {
-                                ++i;
+                        if (toks[i].text == ".") {
+                            sub.push_back(toks[i]);
+                            if (i + 1 < n) sub.push_back(toks[++i]);
+                        } else if (toks[i].text == "[") {
+                            int d = 0;
+                            do {
                                 if (toks[i].text == "[") d++;
                                 else if (toks[i].text == "]") d--;
-                                out << toks[i].text;
-                            }
-                        } else if (i + 1 < n) {
-                            ++i;
-                            out << toks[i].text;
+                                sub.push_back(toks[i]);
+                                if (d > 0) ++i;
+                            } while (i < n && d > 0);
+                        } else if (toks[i].text == "(") {
+                            int d = 0;
+                            do {
+                                if (toks[i].text == "(") d++;
+                                else if (toks[i].text == ")") d--;
+                                sub.push_back(toks[i]);
+                                if (d > 0) ++i;
+                            } while (i < n && d > 0);
                         }
                     }
+                    out << rewrite_tokens_to_msl(sub, global_members, global_types, helper_funcs, struct_names, var_types);
                 }
                 out << ") ";
                 continue;
@@ -1777,6 +1849,10 @@ std::string rewrite_tokens_to_msl(
             if (s == "clip") { out << "hlsl_clip"; continue; }
             if (s == "pow") { out << "hlsl_pow"; continue; }
             if (s == "lit") { out << "hlsl_lit"; continue; }
+            if (s == "rcp") { out << "hlsl_rcp"; continue; }
+            if (s == "mad") { out << "hlsl_mad"; continue; }
+            if (s == "degrees") { out << "hlsl_degrees"; continue; }
+            if (s == "radians") { out << "hlsl_radians"; continue; }
             if (helper_funcs.count(s)) {
                 out << s << "(_g";
                 if (i + 2 < n && toks[i + 2].text != ")") out << ", ";
@@ -1925,6 +2001,19 @@ TranspileResult transpile_hlsl_to_msl(
                 }
                 if (prog.struct_map.count(tk.text)) {
                     referenced_structs.insert(tk.text);
+                }
+            }
+        }
+    }
+    // Also transitively include any nested struct types referenced by fields of referenced structs
+    bool added_s = true;
+    while (added_s) {
+        added_s = false;
+        for (const auto& sd : prog.structs) {
+            if (!referenced_structs.count(sd.name)) continue;
+            for (const auto& f : sd.fields) {
+                if (prog.struct_map.count(f.type) && referenced_structs.insert(f.type).second) {
+                    added_s = true;
                 }
             }
         }
@@ -2083,6 +2172,7 @@ TranspileResult transpile_hlsl_to_msl(
     for (const GlobalDecl* g : active_const_globals) {
         msl << "constant " << map_type_to_msl(g->type) << " " << g->name;
         if (g->array_size > 0) msl << "[" << g->array_size << "]";
+        else if (g->array_size < 0) msl << "[]";
         msl << " = " << rewrite_tokens_to_msl(g->init_tokens, {}, global_types, {}, struct_names, {}) << ";\n";
     }
     if (!active_const_globals.empty()) msl << "\n";

@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <pthread.h>
+#include <unistd.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -126,11 +127,17 @@ struct WaitableState {
 
 struct WinHandle {
     HandleKind kind;
-    int ref_count = 1;
 
     // File / Pipe
     int fd = -1;
     std::string path;
+
+    ~WinHandle() {
+        if (fd > 2) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
 
     // Event / Mutex / Semaphore / Thread wait state
     bool manual_reset = false;
@@ -206,6 +213,28 @@ public:
         return nullptr;
     }
 
+    template <typename Factory>
+    uint32_t find_or_create_named(HandleKind kind, const std::string& name, Factory&& make_obj, bool& out_existed) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        out_existed = false;
+        if (!name.empty()) {
+            for (const auto& [_, obj] : handles_) {
+                if (obj->kind == kind && obj->name == name) {
+                    out_existed = true;
+                    uint32_t id = next_handle_;
+                    next_handle_ += 4u;
+                    handles_[id] = obj;
+                    return id;
+                }
+            }
+        }
+        auto h = make_obj();
+        uint32_t id = next_handle_;
+        next_handle_ += 4u;
+        handles_[id] = std::move(h);
+        return id;
+    }
+
     // Global wait notification broker (wakes any thread blocked in WaitForSingleObject/WaitForMultipleObjects)
     std::mutex& wait_mutex() { return wait_mtx_; }
     std::condition_variable& wait_cv() { return wait_cv_; }
@@ -220,13 +249,17 @@ private:
     std::condition_variable wait_cv_;
 };
 
-// Wake any WaitForMultipleObjects waiters after releasing h.mtx (strict lock order: wait_mtx -> h.mtx)
+// Wake any WaitForMultipleObjects waiters after releasing h.mtx (strict lock order: wait_mtx -> h.mtx).
+// seq_cst fence prevents ARM64 Store-Load reordering between signaled=true and multi_waiters load.
 inline void notify_handle_multi_waiters(const WinHandle& h) {
-    if (h.multi_waiters.load(std::memory_order_acquire) > 0) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (h.multi_waiters.load(std::memory_order_seq_cst) > 0) {
         std::lock_guard<std::mutex> lk(HandleTable::instance().wait_mutex());
         HandleTable::instance().notify_all();
     }
 }
+
+extern thread_local X86Context* g_crash_ctx;
 
 // Registration entry points for each subsystem
 void register_kernel32();
@@ -238,7 +271,9 @@ void prewarm_d3d9_metal();
 void shutdown_d3d9_metal();
 void register_audio();
 void prewarm_audio();
+void shutdown_audio();
 void register_input();
+uint32_t wait_win32_objects(const std::vector<std::shared_ptr<WinHandle>>& objs, bool wait_all, uint32_t timeout_ms, uint32_t cur_tid);
 
 struct DisplayModeInfo {
     uint32_t width = 1280;

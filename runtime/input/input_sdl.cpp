@@ -32,6 +32,7 @@ enum class DiDevKind { Keyboard, Mouse, Gamepad, Joystick };
 
 struct DiDeviceObj {
     uint32_t id = 0;
+    uint32_t ref_count = 1;
     DiDevKind kind = DiDevKind::Keyboard;
     int slot_idx = 0;
     bool is_driving = false;
@@ -42,11 +43,14 @@ struct DiDeviceObj {
     std::string dev_name;
     float prev_mouse_x = 0.0f;
     float prev_mouse_y = 0.0f;
+    float mouse_accum_x = 0.0f;
+    float mouse_accum_y = 0.0f;
     bool mouse_init = false;
 };
 
 struct DiEffectObj {
     uint32_t id = 0;
+    uint32_t ref_count = 1;
     uint32_t dev_id = 0;
     uint32_t magnitude = 0; // 0..10000
     bool active = false;
@@ -69,13 +73,19 @@ struct InputState {
     uint32_t vt_dev = 0;
     uint32_t vt_effect = 0;
     uint32_t di8_va = 0;
+    uint32_t di8_ref_count = 1;
     uint32_t next_id = 1;
     std::unordered_map<uint32_t, std::shared_ptr<DiDeviceObj>> devices;
     std::unordered_map<uint32_t, std::shared_ptr<DiEffectObj>> effects;
 
     SDL_Gamepad* gamepads[4] = {};
+    SDL_JoystickID gamepad_ids[4] = {};
     SDL_Joystick* raw_joysticks[4] = {};
+    SDL_JoystickID raw_joy_ids[4] = {};
     uint32_t xinput_packet[4] = {};
+    uint8_t prev_xinput_pad[4][12] = {};
+    bool prev_xinput_valid[4] = {};
+    bool focus_rumble_cleared = false;
     uint64_t last_refresh_ms = 0;
 
     void refresh_gamepads(bool force = false) {
@@ -88,37 +98,69 @@ struct InputState {
         std::vector<SDL_JoystickID> gp_ids;
         std::vector<SDL_JoystickID> raw_ids;
         for (int i = 0; i < count; ++i) {
-            if (SDL_IsGamepad(ids[i])) {
-                if (gp_ids.size() < 4) gp_ids.push_back(ids[i]);
-            } else {
-                if (raw_ids.size() < 4) raw_ids.push_back(ids[i]);
-            }
-        }
-        for (int i = 0; i < 4; ++i) {
-            if (i < static_cast<int>(gp_ids.size())) {
-                if (!gamepads[i] || SDL_GetGamepadID(gamepads[i]) != gp_ids[i]) {
-                    if (gamepads[i]) SDL_CloseGamepad(gamepads[i]);
-                    gamepads[i] = SDL_OpenGamepad(gp_ids[i]);
-                }
-            } else if (gamepads[i]) {
-                SDL_CloseGamepad(gamepads[i]);
-                gamepads[i] = nullptr;
-            }
-            if (i < static_cast<int>(raw_ids.size())) {
-                if (!raw_joysticks[i] || SDL_GetJoystickID(raw_joysticks[i]) != raw_ids[i]) {
-                    if (raw_joysticks[i]) SDL_CloseJoystick(raw_joysticks[i]);
-                    raw_joysticks[i] = SDL_OpenJoystick(raw_ids[i]);
-                }
-            } else if (raw_joysticks[i]) {
-                SDL_CloseJoystick(raw_joysticks[i]);
-                raw_joysticks[i] = nullptr;
-            }
+            if (SDL_IsGamepad(ids[i])) gp_ids.push_back(ids[i]);
+            else raw_ids.push_back(ids[i]);
         }
         SDL_free(ids);
+
+        // Preserve stable slot indices for already-open gamepads; close disconnected ones first.
+        for (int i = 0; i < 4; ++i) {
+            if (gamepads[i]) {
+                bool still_present = std::find(gp_ids.begin(), gp_ids.end(), gamepad_ids[i]) != gp_ids.end();
+                if (!still_present) {
+                    SDL_CloseGamepad(gamepads[i]);
+                    gamepads[i] = nullptr;
+                    gamepad_ids[i] = 0;
+                    prev_xinput_valid[i] = false;
+                }
+            }
+            if (raw_joysticks[i]) {
+                bool still_present = std::find(raw_ids.begin(), raw_ids.end(), raw_joy_ids[i]) != raw_ids.end();
+                if (!still_present) {
+                    SDL_CloseJoystick(raw_joysticks[i]);
+                    raw_joysticks[i] = nullptr;
+                    raw_joy_ids[i] = 0;
+                }
+            }
+        }
+        // Assign newly connected gamepads/joysticks into the first free slot.
+        for (SDL_JoystickID jid : gp_ids) {
+            bool already = false;
+            for (int i = 0; i < 4; ++i) if (gamepads[i] && gamepad_ids[i] == jid) { already = true; break; }
+            if (already) continue;
+            for (int i = 0; i < 4; ++i) {
+                if (!gamepads[i]) {
+                    gamepads[i] = SDL_OpenGamepad(jid);
+                    gamepad_ids[i] = gamepads[i] ? jid : 0;
+                    prev_xinput_valid[i] = false;
+                    break;
+                }
+            }
+        }
+        for (SDL_JoystickID jid : raw_ids) {
+            bool already = false;
+            for (int i = 0; i < 4; ++i) if (raw_joysticks[i] && raw_joy_ids[i] == jid) { already = true; break; }
+            if (already) continue;
+            for (int i = 0; i < 4; ++i) {
+                if (!raw_joysticks[i]) {
+                    raw_joysticks[i] = SDL_OpenJoystick(jid);
+                    raw_joy_ids[i] = raw_joysticks[i] ? jid : 0;
+                    break;
+                }
+            }
+        }
+    }
+
+    void stop_all_rumble() {
+        for (int i = 0; i < 4; ++i) {
+            if (gamepads[i]) SDL_RumbleGamepad(gamepads[i], 0, 0, 0);
+            if (raw_joysticks[i]) SDL_RumbleJoystick(raw_joysticks[i], 0, 0, 0);
+        }
     }
 
     void rumble_device(const std::shared_ptr<DiDeviceObj>& dev, uint16_t lo, uint16_t hi, uint32_t ms) {
         if (!dev) return;
+        if (!is_app_focused()) { lo = 0; hi = 0; ms = 0; }
         if (dev->kind == DiDevKind::Gamepad && dev->slot_idx < 4 && gamepads[dev->slot_idx]) {
             SDL_RumbleGamepad(gamepads[dev->slot_idx], lo, hi, ms);
         } else if (dev->kind == DiDevKind::Joystick && dev->slot_idx < 4 && raw_joysticks[dev->slot_idx]) {
@@ -225,11 +267,17 @@ uint8_t sdl_to_dik(SDL_Scancode sc) {
         case SDL_SCANCODE_KP_3:         return 0x51;
         case SDL_SCANCODE_KP_0:         return 0x52;
         case SDL_SCANCODE_KP_PERIOD:    return 0x53;
+        case SDL_SCANCODE_NONUSBACKSLASH: return 0x56;
         case SDL_SCANCODE_F11:          return 0x57;
         case SDL_SCANCODE_F12:          return 0x58;
+        case SDL_SCANCODE_F13:          return 0x64;
+        case SDL_SCANCODE_F14:          return 0x65;
+        case SDL_SCANCODE_F15:          return 0x66;
+        case SDL_SCANCODE_KP_EQUALS:    return 0x8D;
         case SDL_SCANCODE_KP_ENTER:     return 0x9C;
         case SDL_SCANCODE_RCTRL:        return 0x9D;
         case SDL_SCANCODE_KP_DIVIDE:    return 0xB5;
+        case SDL_SCANCODE_PRINTSCREEN:  return 0xB7;
         case SDL_SCANCODE_RALT:         return 0xB8;
         case SDL_SCANCODE_PAUSE:        return 0xC5;
         case SDL_SCANCODE_HOME:         return 0xC7;
@@ -242,6 +290,9 @@ uint8_t sdl_to_dik(SDL_Scancode sc) {
         case SDL_SCANCODE_PAGEDOWN:     return 0xD1;
         case SDL_SCANCODE_INSERT:       return 0xD2;
         case SDL_SCANCODE_DELETE:       return 0xD3;
+        case SDL_SCANCODE_LGUI:         return 0xDB;
+        case SDL_SCANCODE_RGUI:         return 0xDC;
+        case SDL_SCANCODE_APPLICATION:  return 0xDD;
         default:                        return 0;
     }
 }
@@ -344,11 +395,17 @@ const char* dik_key_name(uint32_t dik) {
         case 0x51: return "Num 3";
         case 0x52: return "Num 0";
         case 0x53: return "Num Del";
+        case 0x56: return "OEM 102";
         case 0x57: return "F11";
         case 0x58: return "F12";
+        case 0x64: return "F13";
+        case 0x65: return "F14";
+        case 0x66: return "F15";
+        case 0x8D: return "Num =";
         case 0x9C: return "Num Enter";
         case 0x9D: return "Right Ctrl";
         case 0xB5: return "Num /";
+        case 0xB7: return "Sys Req";
         case 0xB8: return "Right Alt";
         case 0xC5: return "Pause";
         case 0xC7: return "Home";
@@ -361,6 +418,9 @@ const char* dik_key_name(uint32_t dik) {
         case 0xD1: return "Page Down";
         case 0xD2: return "Insert";
         case 0xD3: return "Delete";
+        case 0xDB: return "Left Windows";
+        case 0xDC: return "Right Windows";
+        case 0xDD: return "Apps";
         default: return nullptr;
     }
 }
@@ -376,7 +436,7 @@ struct DiObjDesc {
 std::vector<DiObjDesc> get_device_objects(DiDevKind kind) {
     std::vector<DiObjDesc> out;
     if (kind == DiDevKind::Keyboard) {
-        for (uint32_t dik = 1; dik <= 0xD3; ++dik) {
+        for (uint32_t dik = 1; dik <= 0xDF; ++dik) {
             const char* nm = dik_key_name(dik);
             if (!nm) continue;
             // GUID_Key = {55728220-D33C-11CF-BFC7-444553540000}, DIDFT_PSHBUTTON = 0x04
@@ -412,7 +472,8 @@ std::vector<DiObjDesc> get_device_objects(DiDevKind kind) {
 }
 
 void write_device_object_instance_w(uint32_t va, uint32_t max_sz, const DiObjDesc& obj, bool ff_axis = false) {
-    uint32_t sz = (max_sz >= 0x240u) ? 0x240u : ((max_sz >= 0x228u) ? max_sz : 0x240u);
+    if (max_sz < 0x228u) return;
+    uint32_t sz = (max_sz >= 0x240u) ? 0x240u : max_sz;
     std::memset(g_mem + va, 0, sz);
     mem_w32(va + 0x00, sz);
     write_guid_full(va + 0x04, obj.guid_d1, obj.guid_d2);
@@ -420,6 +481,29 @@ void write_device_object_instance_w(uint32_t va, uint32_t max_sz, const DiObjDes
     mem_w32(va + 0x18, obj.dw_type);
     mem_w32(va + 0x1C, ff_axis ? 0x00000001u : 0u); // DIDOI_FFACTUATOR on X/Y axes for FFB
     write_guest_wstr(va + 0x20, 260, obj.name);
+}
+
+uint32_t parse_dieffect_magnitude(uint32_t peff, uint32_t fallback_mag) {
+    if (!peff) return fallback_mag;
+    uint32_t gain = mem_r32(peff + 0x10); // dwGain (0..10000)
+    if (gain > 10000u) gain = 10000u;
+    uint32_t cb_tp = mem_r32(peff + 0x2C);
+    uint32_t p_tp = mem_r32(peff + 0x30);
+    uint32_t base_mag = 10000u;
+    if (p_tp && cb_tp == 4u) { // DICONSTANTFORCE { LONG lMagnitude; }
+        int32_t lm = static_cast<int32_t>(mem_r32(p_tp));
+        base_mag = static_cast<uint32_t>(std::min<int64_t>(10000, std::llabs(static_cast<int64_t>(lm))));
+    } else if (p_tp && cb_tp == 8u) { // DIRAMPFORCE { LONG lStart; LONG lEnd; }
+        int32_t ls = static_cast<int32_t>(mem_r32(p_tp));
+        int32_t le = static_cast<int32_t>(mem_r32(p_tp + 4));
+        int64_t m = std::max(std::llabs(static_cast<int64_t>(ls)), std::llabs(static_cast<int64_t>(le)));
+        base_mag = static_cast<uint32_t>(std::min<int64_t>(10000, m));
+    } else if (p_tp && cb_tp == 16u) { // DIPERIODIC { DWORD dwMagnitude; ... }
+        base_mag = std::min<uint32_t>(10000u, mem_r32(p_tp));
+    } else {
+        return gain;
+    }
+    return (base_mag * gain) / 10000u;
 }
 
 void write_device_instance_w(uint32_t va, uint32_t guid_inst_d1, uint32_t guid_prod_d1, uint32_t dev_type, const std::string& name) {
@@ -440,9 +524,10 @@ uint32_t di_stub(const std::string& name, uint32_t nargs, uint32_t ret = DI_OK_V
 }
 
 void build_dinput_vtables() {
+    static std::once_flag once;
+    std::call_once(once, []() {
     auto& st = g_inp();
     auto& d = Dispatch::instance();
-    if (st.vt_di8 != 0) return;
 
     auto th = [&](const char* name, ThunkHandler fn) {
         return d.register_com_thunk(name, fn);
@@ -451,18 +536,38 @@ void build_dinput_vtables() {
     // ---- IDirectInputEffect (13 slots) ----
     {
         std::vector<uint32_t> vt(13);
-        vt[0] = di_stub("DIEffect::QI", 3);
-        vt[1] = di_stub("DIEffect::AddRef", 1, 2);
+        vt[0] = th("DIEffect::QI", [](X86Context* c) {
+            uint32_t self = stack_arg(c, 0);
+            uint32_t ppv = stack_arg(c, 2);
+            if (!ppv) { ret_stdcall(c, 3, DIERR_INVALIDPARAM); return; }
+            uint32_t eid = mem_r32(self + 4);
+            auto& g = g_inp(); std::lock_guard<std::mutex> lk(g.mtx);
+            if (auto it = g.effects.find(eid); it != g.effects.end()) it->second->ref_count++;
+            mem_w32(ppv, self);
+            ret_stdcall(c, 3, DI_OK_VAL);
+        });
+        vt[1] = th("DIEffect::AddRef", [](X86Context* c) {
+            uint32_t eid = mem_r32(stack_arg(c, 0) + 4);
+            auto& g = g_inp(); std::lock_guard<std::mutex> lk(g.mtx);
+            uint32_t rc = 1;
+            if (auto it = g.effects.find(eid); it != g.effects.end()) rc = ++it->second->ref_count;
+            ret_stdcall(c, 1, rc);
+        });
         vt[2] = th("DIEffect::Release", [](X86Context* c) {
             uint32_t eid = mem_r32(stack_arg(c, 0) + 4);
             auto& g = g_inp(); std::lock_guard<std::mutex> lk(g.mtx);
+            uint32_t rc = 0;
             auto it = g.effects.find(eid);
             if (it != g.effects.end()) {
-                auto dit = g.devices.find(it->second->dev_id);
-                if (dit != g.devices.end()) g.rumble_device(dit->second, 0, 0, 0);
-                g.effects.erase(it);
+                if (it->second->ref_count > 1) {
+                    rc = --it->second->ref_count;
+                } else {
+                    auto dit = g.devices.find(it->second->dev_id);
+                    if (dit != g.devices.end()) g.rumble_device(dit->second, 0, 0, 0);
+                    g.effects.erase(it);
+                }
             }
-            ret_stdcall(c, 1, 0u);
+            ret_stdcall(c, 1, rc);
         });
         vt[3] = di_stub("DIEffect::Initialize", 4);
         vt[4] = di_stub("DIEffect::GetEffectGuid", 2);
@@ -473,19 +578,12 @@ void build_dinput_vtables() {
             auto& g = g_inp(); std::lock_guard<std::mutex> lk(g.mtx);
             auto it = g.effects.find(eid);
             if (it != g.effects.end() && peff) {
-                uint32_t gain = mem_r32(peff + 0x10); // dwGain (0..10000)
-                uint32_t cb_tp = mem_r32(peff + 0x2C);
-                uint32_t p_tp = mem_r32(peff + 0x30);
-                uint32_t mag = gain;
-                if (cb_tp == 4u && p_tp) { // DICONSTANTFORCE { LONG lMagnitude; }
-                    int32_t lm = static_cast<int32_t>(mem_r32(p_tp));
-                    mag = static_cast<uint32_t>(std::min<int32_t>(10000, std::abs(lm)));
-                }
+                uint32_t mag = parse_dieffect_magnitude(peff, it->second->magnitude);
                 it->second->magnitude = mag;
                 if (it->second->active) {
                     uint16_t level = static_cast<uint16_t>(std::min<uint32_t>(65535u, (mag * 65535u) / 10000u));
                     auto dit = g.devices.find(it->second->dev_id);
-                    if (dit != g.devices.end()) g.rumble_device(dit->second, level, level, 250);
+                    if (dit != g.devices.end()) g.rumble_device(dit->second, level, level, level > 0 ? 5000 : 0);
                 }
             }
             ret_stdcall(c, 3, DI_OK_VAL);
@@ -498,7 +596,7 @@ void build_dinput_vtables() {
                 it->second->active = true;
                 uint16_t level = static_cast<uint16_t>(std::min<uint32_t>(65535u, (it->second->magnitude * 65535u) / 10000u));
                 auto dit = g.devices.find(it->second->dev_id);
-                if (dit != g.devices.end() && level > 0) g.rumble_device(dit->second, level, level, 250);
+                if (dit != g.devices.end() && level > 0) g.rumble_device(dit->second, level, level, 5000);
             }
             ret_stdcall(c, 3, DI_OK_VAL);
         });
@@ -524,9 +622,38 @@ void build_dinput_vtables() {
     // ---- IDirectInputDevice8W (32 slots: 0..31) ----
     {
         std::vector<uint32_t> vt(32);
-        vt[0] = di_stub("DIDev::QI", 3);
-        vt[1] = di_stub("DIDev::AddRef", 1, 2);
-        vt[2] = di_stub("DIDev::Release", 1, 1);
+        vt[0] = th("DIDev::QI", [](X86Context* c) {
+            uint32_t self = stack_arg(c, 0);
+            uint32_t ppv = stack_arg(c, 2);
+            if (!ppv) { ret_stdcall(c, 3, DIERR_INVALIDPARAM); return; }
+            uint32_t id = mem_r32(self + 4);
+            auto& g = g_inp(); std::lock_guard<std::mutex> lk(g.mtx);
+            if (auto it = g.devices.find(id); it != g.devices.end()) it->second->ref_count++;
+            mem_w32(ppv, self);
+            ret_stdcall(c, 3, DI_OK_VAL);
+        });
+        vt[1] = th("DIDev::AddRef", [](X86Context* c) {
+            uint32_t id = mem_r32(stack_arg(c, 0) + 4);
+            auto& g = g_inp(); std::lock_guard<std::mutex> lk(g.mtx);
+            uint32_t rc = 1;
+            if (auto it = g.devices.find(id); it != g.devices.end()) rc = ++it->second->ref_count;
+            ret_stdcall(c, 1, rc);
+        });
+        vt[2] = th("DIDev::Release", [](X86Context* c) {
+            uint32_t id = mem_r32(stack_arg(c, 0) + 4);
+            auto& g = g_inp(); std::lock_guard<std::mutex> lk(g.mtx);
+            uint32_t rc = 0;
+            auto it = g.devices.find(id);
+            if (it != g.devices.end()) {
+                if (it->second->ref_count > 1) {
+                    rc = --it->second->ref_count;
+                } else {
+                    g.rumble_device(it->second, 0, 0, 0);
+                    g.devices.erase(it);
+                }
+            }
+            ret_stdcall(c, 1, rc);
+        });
         vt[3] = th("DIDev::GetCapabilities", [](X86Context* c) {
             uint32_t id = mem_r32(stack_arg(c, 0) + 4);
             uint32_t pcaps = stack_arg(c, 1);
@@ -553,6 +680,11 @@ void build_dinput_vtables() {
                         mem_w32(pcaps + 12, 8);          // dwAxes (6 + 2 sliders)
                         mem_w32(pcaps + 16, 32);         // dwButtons
                         mem_w32(pcaps + 20, 1);          // dwPOVs
+                        mem_w32(pcaps + 24, 10000);      // dwFFSamplePeriod (10ms)
+                        mem_w32(pcaps + 28, 10000);      // dwFFMinTimeResolution
+                        mem_w32(pcaps + 32, 1);          // dwFirmwareRevision
+                        mem_w32(pcaps + 36, 1);          // dwHardwareRevision
+                        mem_w32(pcaps + 40, 1);          // dwFFDriverVersion
                     }
                 }
             }
@@ -656,17 +788,26 @@ void build_dinput_vtables() {
             auto& dev = it->second;
 
             if (!is_app_focused()) {
+                if (!g.focus_rumble_cleared) {
+                    g.stop_all_rumble();
+                    g.focus_rumble_cleared = true;
+                }
                 if (dev->kind == DiDevKind::Mouse) {
                     dev->mouse_init = false;
+                    dev->mouse_accum_x = 0.0f;
+                    dev->mouse_accum_y = 0.0f;
                     (void)consume_mouse_wheel_delta();
                 } else if ((dev->kind == DiDevKind::Gamepad || dev->kind == DiDevKind::Joystick) && cb >= 80) {
                     int32_t center = (dev->axis_min + dev->axis_max) / 2;
                     for (int a = 0; a < 6; ++a) mem_w32(pdata + a * 4, static_cast<uint32_t>(center));
+                    mem_w32(pdata + 24, static_cast<uint32_t>(dev->axis_min));
+                    mem_w32(pdata + 28, static_cast<uint32_t>(dev->axis_min));
                     for (int p = 0; p < 4; ++p) mem_w32(pdata + 32 + p * 4, 0xFFFFFFFFu);
                 }
                 ret_stdcall(c, 3, DI_OK_VAL);
                 return;
             }
+            g.focus_rumble_cleared = false;
             if (dev->kind == DiDevKind::Keyboard && cb >= 256) {
                 int num_keys = 0;
                 const bool* ks = SDL_GetKeyboardState(&num_keys);
@@ -680,8 +821,18 @@ void build_dinput_vtables() {
             } else if (dev->kind == DiDevKind::Mouse && cb >= 16) {
                 float mx = 0, my = 0;
                 SDL_MouseButtonFlags btns = SDL_GetMouseState(&mx, &my);
-                int32_t dx = dev->mouse_init ? static_cast<int32_t>(mx - dev->prev_mouse_x) : 0;
-                int32_t dy = dev->mouse_init ? static_cast<int32_t>(my - dev->prev_mouse_y) : 0;
+                int32_t dx = 0, dy = 0;
+                if (dev->mouse_init) {
+                    dev->mouse_accum_x += (mx - dev->prev_mouse_x);
+                    dev->mouse_accum_y += (my - dev->prev_mouse_y);
+                    dx = static_cast<int32_t>(std::trunc(dev->mouse_accum_x));
+                    dy = static_cast<int32_t>(std::trunc(dev->mouse_accum_y));
+                    dev->mouse_accum_x -= static_cast<float>(dx);
+                    dev->mouse_accum_y -= static_cast<float>(dy);
+                } else {
+                    dev->mouse_accum_x = 0.0f;
+                    dev->mouse_accum_y = 0.0f;
+                }
                 dev->prev_mouse_x = mx; dev->prev_mouse_y = my; dev->mouse_init = true;
                 mem_w32(pdata + 0, static_cast<uint32_t>(dx));
                 mem_w32(pdata + 4, static_cast<uint32_t>(dy));
@@ -698,8 +849,14 @@ void build_dinput_vtables() {
                 SDL_Gamepad* pad = (dev->slot_idx < 4) ? g.gamepads[dev->slot_idx] : nullptr;
                 int32_t center = (dev->axis_min + dev->axis_max) / 2;
                 int32_t half = (dev->axis_max - dev->axis_min) / 2;
+                int32_t span = dev->axis_max - dev->axis_min;
                 auto scale_axis = [&](int16_t raw) -> uint32_t {
                     int32_t scaled = center + static_cast<int32_t>(std::lround((static_cast<double>(raw) / 32767.0) * half));
+                    return static_cast<uint32_t>(std::clamp(scaled, dev->axis_min, dev->axis_max));
+                };
+                auto scale_trigger = [&](int16_t raw) -> uint32_t {
+                    double t = std::clamp(static_cast<double>(raw) / 32767.0, 0.0, 1.0);
+                    int32_t scaled = dev->axis_min + static_cast<int32_t>(std::lround(t * span));
                     return static_cast<uint32_t>(std::clamp(scaled, dev->axis_min, dev->axis_max));
                 };
                 if (pad) {
@@ -711,9 +868,9 @@ void build_dinput_vtables() {
                     mem_w32(pdata + 12, scale_axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX)));
                     mem_w32(pdata + 16, scale_axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY)));
                     mem_w32(pdata + 20, scale_axis(rt_raw));
-                    // rglSlider[0..1] in 0..65535 for Burnout's DIJOYSTATE2 trigger/pedal reads
-                    mem_w32(pdata + 24, static_cast<uint32_t>(std::clamp<int>(lt_raw * 2, 0, 65535)));
-                    mem_w32(pdata + 28, static_cast<uint32_t>(std::clamp<int>(rt_raw * 2, 0, 65535)));
+                    // rglSlider[0..1] scaled to [axis_min, axis_max] for Burnout's DIJOYSTATE2 trigger/pedal reads
+                    mem_w32(pdata + 24, scale_trigger(lt_raw));
+                    mem_w32(pdata + 28, scale_trigger(rt_raw));
                     uint32_t pov = 0xFFFFFFFFu;
                     bool up = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_UP);
                     bool dn = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_DOWN);
@@ -739,6 +896,8 @@ void build_dinput_vtables() {
                     }
                 } else {
                     for (int a = 0; a < 6; ++a) mem_w32(pdata + a * 4, static_cast<uint32_t>(center));
+                    mem_w32(pdata + 24, static_cast<uint32_t>(dev->axis_min));
+                    mem_w32(pdata + 28, static_cast<uint32_t>(dev->axis_min));
                     for (int p = 0; p < 4; ++p) mem_w32(pdata + 32 + p * 4, 0xFFFFFFFFu);
                 }
             } else if (dev->kind == DiDevKind::Joystick && cb >= 80) {
@@ -758,7 +917,7 @@ void build_dinput_vtables() {
                     }
                     for (int s = 0; s < 2; ++s) {
                         int16_t v = (6 + s < naxes) ? SDL_GetJoystickAxis(joy, 6 + s) : -32768;
-                        mem_w32(pdata + 24 + s * 4, static_cast<uint32_t>(std::clamp<int>(static_cast<int>(v) + 32768, 0, 65535)));
+                        mem_w32(pdata + 24 + s * 4, scale_axis(v));
                     }
                     int nhats = SDL_GetNumJoystickHats(joy);
                     for (int h = 0; h < 4; ++h) {
@@ -782,6 +941,8 @@ void build_dinput_vtables() {
                     }
                 } else {
                     for (int a = 0; a < 6; ++a) mem_w32(pdata + a * 4, static_cast<uint32_t>(center));
+                    mem_w32(pdata + 24, static_cast<uint32_t>(dev->axis_min));
+                    mem_w32(pdata + 28, static_cast<uint32_t>(dev->axis_min));
                     for (int p = 0; p < 4; ++p) mem_w32(pdata + 32 + p * 4, 0xFFFFFFFFu);
                 }
             }
@@ -852,11 +1013,13 @@ void build_dinput_vtables() {
         vt[17] = di_stub("DIDev::Initialize", 4, DI_OK_VAL);
         vt[18] = th("DIDev::CreateEffect", [](X86Context* c) {
             uint32_t dev_id = mem_r32(stack_arg(c, 0) + 4);
+            uint32_t peff = stack_arg(c, 2);
             uint32_t ppeff = stack_arg(c, 3);
             auto& g = g_inp(); std::lock_guard<std::mutex> lk(g.mtx);
             auto eff = std::make_shared<DiEffectObj>();
             eff->id = g.next_id++;
             eff->dev_id = dev_id;
+            eff->magnitude = parse_dieffect_magnitude(peff, 0u);
             g.effects[eff->id] = eff;
             if (ppeff) mem_w32(ppeff, alloc_com(g.vt_effect, eff->id));
             ret_stdcall(c, 5, DI_OK_VAL);
@@ -880,9 +1043,24 @@ void build_dinput_vtables() {
     // ---- IDirectInput8W (11 slots: 0..10) ----
     {
         std::vector<uint32_t> vt(11);
-        vt[0] = di_stub("DI8::QI", 3);
-        vt[1] = di_stub("DI8::AddRef", 1, 2);
-        vt[2] = di_stub("DI8::Release", 1, 1);
+        vt[0] = th("DI8::QI", [](X86Context* c) {
+            uint32_t self = stack_arg(c, 0);
+            uint32_t ppv = stack_arg(c, 2);
+            if (!ppv) { ret_stdcall(c, 3, DIERR_INVALIDPARAM); return; }
+            auto& g = g_inp(); std::lock_guard<std::mutex> lk(g.mtx);
+            g.di8_ref_count++;
+            mem_w32(ppv, self);
+            ret_stdcall(c, 3, DI_OK_VAL);
+        });
+        vt[1] = th("DI8::AddRef", [](X86Context* c) {
+            auto& g = g_inp(); std::lock_guard<std::mutex> lk(g.mtx);
+            ret_stdcall(c, 1, ++g.di8_ref_count);
+        });
+        vt[2] = th("DI8::Release", [](X86Context* c) {
+            auto& g = g_inp(); std::lock_guard<std::mutex> lk(g.mtx);
+            uint32_t rc = (g.di8_ref_count > 1) ? --g.di8_ref_count : 1u;
+            ret_stdcall(c, 1, rc);
+        });
         vt[3] = th("DI8::CreateDevice", [](X86Context* c) {
             uint32_t rguid = stack_arg(c, 1);
             uint32_t ppdev = stack_arg(c, 2);
@@ -895,7 +1073,7 @@ void build_dinput_vtables() {
             else if (d1 >= GUID_JOYSTICK_BASE_D1 && d1 < GUID_JOYSTICK_BASE_D1 + 4) {
                 dev->kind = DiDevKind::Joystick;
                 dev->slot_idx = static_cast<int>(d1 - GUID_JOYSTICK_BASE_D1);
-                g.refresh_gamepads();
+                g.refresh_gamepads(true);
                 SDL_Joystick* joy = g.raw_joysticks[dev->slot_idx];
                 const char* nm = joy ? SDL_GetJoystickName(joy) : "Joystick";
                 dev->dev_name = nm ? nm : "Joystick";
@@ -906,7 +1084,7 @@ void build_dinput_vtables() {
             } else {
                 dev->kind = DiDevKind::Gamepad;
                 dev->slot_idx = (d1 >= GUID_GAMEPAD_BASE_D1 && d1 < GUID_GAMEPAD_BASE_D1 + 4) ? static_cast<int>(d1 - GUID_GAMEPAD_BASE_D1) : 0;
-                g.refresh_gamepads();
+                g.refresh_gamepads(true);
                 SDL_Gamepad* pad = g.gamepads[dev->slot_idx];
                 const char* nm = pad ? SDL_GetGamepadName(pad) : "XInput Controller";
                 dev->dev_name = nm ? nm : "XInput Controller";
@@ -919,9 +1097,11 @@ void build_dinput_vtables() {
         });
         vt[4] = th("DI8::EnumDevices", [](X86Context* c) {
             // (this, dwDevType, lpCallback, pvRef, dwFlags)
-            uint32_t dev_type = stack_arg(c, 1);
+            uint32_t dev_type = stack_arg(c, 1) & 0xFFu;
             uint32_t cb_va = stack_arg(c, 2);
             uint32_t pv_ref = stack_arg(c, 3);
+            uint32_t dw_flags = stack_arg(c, 4);
+            bool ffb_only = (dw_flags & 0x00000100u) != 0; // DIEDFL_FORCEFEEDBACK
             if (cb_va) {
                 uint32_t inst_va = GuestMemory::instance().heap_alloc(1120u, true);
                 auto invoke_cb = [&](uint32_t guid_inst_d1, uint32_t guid_prod_d1, uint32_t dtype, const std::string& name) -> bool {
@@ -934,17 +1114,20 @@ void build_dinput_vtables() {
                     return sub.eax != 0; // DIENUM_CONTINUE = 1
                 };
                 bool cont = true;
-                if (dev_type == 0 || dev_type == 3) cont = invoke_cb(GUID_SYSKEYBOARD_D1, GUID_SYSKEYBOARD_D1, 0x0413u, "Apple Keyboard");
-                if (cont && (dev_type == 0 || dev_type == 2)) cont = invoke_cb(GUID_SYSMOUSE_D1, GUID_SYSMOUSE_D1, 0x0212u, "Apple Mouse");
-                if (cont && (dev_type == 0 || dev_type == 4)) {
+                bool want_kbd = !ffb_only && (dev_type == 0 || dev_type == 3 || dev_type == 0x13);
+                bool want_mouse = !ffb_only && (dev_type == 0 || dev_type == 2 || dev_type == 0x12);
+                bool want_gc = (dev_type == 0 || dev_type == 4 || dev_type == 0x14 || dev_type == 0x15 || dev_type == 0x16);
+                if (want_kbd) cont = invoke_cb(GUID_SYSKEYBOARD_D1, GUID_SYSKEYBOARD_D1, 0x0413u, "Apple Keyboard");
+                if (cont && want_mouse) cont = invoke_cb(GUID_SYSMOUSE_D1, GUID_SYSMOUSE_D1, 0x0212u, "Apple Mouse");
+                if (cont && want_gc) {
                     struct EnumEntry { uint32_t inst_d1; uint32_t prod_d1; uint32_t dtype; std::string name; };
                     std::vector<EnumEntry> entries;
                     {
                         auto& g = g_inp();
                         std::lock_guard<std::mutex> lk(g.mtx);
-                        g.refresh_gamepads();
+                        g.refresh_gamepads(true);
                         for (int i = 0; i < 4; ++i) {
-                            if (g.gamepads[i]) {
+                            if (g.gamepads[i] && (dev_type == 0 || dev_type == 4 || dev_type == 0x15)) {
                                 const char* nm = SDL_GetGamepadName(g.gamepads[i]);
                                 entries.push_back({GUID_GAMEPAD_BASE_D1 + i, XINPUT_VIDPID_D1, 0x0215u, nm ? nm : "Gamepad"});
                             }
@@ -956,7 +1139,9 @@ void build_dinput_vtables() {
                                 uint16_t pid = SDL_GetJoystickProduct(g.raw_joysticks[i]);
                                 uint32_t vp = (static_cast<uint32_t>(pid) << 16) | static_cast<uint32_t>(vid);
                                 uint32_t dt = is_driving_device_name(nm) ? 0x0216u : 0x0214u;
-                                entries.push_back({GUID_JOYSTICK_BASE_D1 + i, vp, dt, nm ? nm : "Joystick"});
+                                if (dev_type == 0 || dev_type == 4 || dev_type == (dt & 0xFFu)) {
+                                    entries.push_back({GUID_JOYSTICK_BASE_D1 + i, vp, dt, nm ? nm : "Joystick"});
+                                }
                             }
                         }
                     }
@@ -977,6 +1162,7 @@ void build_dinput_vtables() {
         vt[10] = di_stub("DI8::ConfigureDevices", 5, DI_OK_VAL);
         st.vt_di8 = d.create_com_vtable(vt);
     }
+    });
 }
 
 }  // namespace
@@ -1011,11 +1197,22 @@ void register_input() {
             return;
         }
         if (!is_app_focused()) {
+            if (!g.focus_rumble_cleared) {
+                g.stop_all_rumble();
+                g.focus_rumble_cleared = true;
+            }
+            uint8_t zeros[12] = {};
+            if (!g.prev_xinput_valid[idx] || std::memcmp(g.prev_xinput_pad[idx], zeros, 12) != 0) {
+                std::memset(g.prev_xinput_pad[idx], 0, 12);
+                g.prev_xinput_valid[idx] = true;
+                g.xinput_packet[idx]++;
+            }
             std::memset(g_mem + pstate, 0, 16);
             mem_w32(pstate + 0, g.xinput_packet[idx]);
             ret_stdcall(c, 2, 0u);
             return;
         }
+        g.focus_rumble_cleared = false;
 
         uint16_t btns = 0;
         if (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_UP))        btns |= 0x0001u;
@@ -1040,14 +1237,22 @@ void register_input() {
         int16_t rx = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX);
         int16_t ry = static_cast<int16_t>(std::clamp<int>(-static_cast<int>(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY)), -32768, 32767));
 
-        mem_w32(pstate + 0, ++g.xinput_packet[idx]);
-        mem_w16(pstate + 4, btns);
-        mem_w8(pstate + 6, lt);
-        mem_w8(pstate + 7, rt);
-        mem_w16(pstate + 8,  static_cast<uint16_t>(lx));
-        mem_w16(pstate + 10, static_cast<uint16_t>(ly));
-        mem_w16(pstate + 12, static_cast<uint16_t>(rx));
-        mem_w16(pstate + 14, static_cast<uint16_t>(ry));
+        uint8_t cur_pad[12];
+        std::memcpy(cur_pad + 0, &btns, 2);
+        cur_pad[2] = lt;
+        cur_pad[3] = rt;
+        std::memcpy(cur_pad + 4, &lx, 2);
+        std::memcpy(cur_pad + 6, &ly, 2);
+        std::memcpy(cur_pad + 8, &rx, 2);
+        std::memcpy(cur_pad + 10, &ry, 2);
+        if (!g.prev_xinput_valid[idx] || std::memcmp(g.prev_xinput_pad[idx], cur_pad, 12) != 0) {
+            std::memcpy(g.prev_xinput_pad[idx], cur_pad, 12);
+            g.prev_xinput_valid[idx] = true;
+            g.xinput_packet[idx]++;
+        }
+
+        mem_w32(pstate + 0, g.xinput_packet[idx]);
+        std::memcpy(g_mem + pstate + 4, cur_pad, 12);
         ret_stdcall(c, 2, 0u); // ERROR_SUCCESS
     });
 
@@ -1063,7 +1268,7 @@ void register_input() {
         if (!pad) { ret_stdcall(c, 2, 1167u); return; }
         uint16_t lo = is_app_focused() ? mem_r16(pvib + 0) : 0u;
         uint16_t hi = is_app_focused() ? mem_r16(pvib + 2) : 0u;
-        SDL_RumbleGamepad(pad, lo, hi, 250);
+        SDL_RumbleGamepad(pad, lo, hi, (lo || hi) ? 5000 : 0);
         ret_stdcall(c, 2, 0u);
     });
 }

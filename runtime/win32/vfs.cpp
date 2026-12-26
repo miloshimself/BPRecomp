@@ -28,6 +28,21 @@ std::string trim(const std::string& s) {
     while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
     return s.substr(a, b - a);
 }
+bool write_file_atomic(const std::string& host_path, const std::string& content) {
+    std::string tmp = host_path + ".tmp." + std::to_string(static_cast<unsigned long long>(::getpid()));
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        out.flush();
+        if (!out.good()) { std::remove(tmp.c_str()); return false; }
+    }
+    if (std::rename(tmp.c_str(), host_path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return true;
+}
 }  // namespace
 
 VFS& VFS::instance() {
@@ -36,9 +51,10 @@ VFS& VFS::instance() {
 }
 
 void VFS::init(const std::string& game_root, const std::string& save_root) {
-    game_root_ = fs::weakly_canonical(game_root).string();
-    save_root_ = save_root;
     std::error_code ec;
+    fs::path canon = fs::weakly_canonical(game_root, ec);
+    game_root_ = ec ? game_root : canon.string();
+    save_root_ = save_root;
     fs::create_directories(save_root_ + "/Save", ec);
     fs::create_directories(save_root_ + "/Criterion Games/Burnout Paradise/Save", ec);
 
@@ -104,13 +120,17 @@ std::string VFS::resolve_case_insensitive(const std::string& base_dir, const std
         }
     }
 
+    fs::path base_p(base_dir);
     fs::path cur(base_dir);
     std::stringstream ss(rel_path);
     std::string part;
+    bool all_matched = true;
     while (std::getline(ss, part, '/')) {
         if (part.empty() || part == ".") continue;
         if (part == "..") {
-            cur = cur.parent_path();
+            if (cur != base_p && cur.string().size() > base_dir.size()) {
+                cur = cur.parent_path();
+            }
             continue;
         }
         fs::path direct = cur / part;
@@ -118,14 +138,22 @@ std::string VFS::resolve_case_insensitive(const std::string& base_dir, const std
             cur = direct;
             continue;
         }
-        // Case-insensitive directory lookup (cached for read-only game_root_ dirs)
+        // Case-insensitive directory lookup (scan outside cache_mtx_ so concurrent threads don't stall!)
         bool matched = false;
         std::string target_l = to_lower(part);
         if (is_read_game) {
             std::string dir_s = cur.string();
-            std::lock_guard<std::mutex> lk(cache_mtx_);
-            auto dit = dir_cache_.find(dir_s);
-            if (dit == dir_cache_.end()) {
+            bool have_dir = false;
+            {
+                std::lock_guard<std::mutex> lk(cache_mtx_);
+                auto dit = dir_cache_.find(dir_s);
+                if (dit != dir_cache_.end()) {
+                    have_dir = true;
+                    auto fit = dit->second.find(target_l);
+                    if (fit != dit->second.end()) { cur = fit->second; matched = true; }
+                }
+            }
+            if (!have_dir) {
                 std::unordered_map<std::string, std::string> entries;
                 std::error_code ec;
                 if (fs::is_directory(cur, ec)) {
@@ -134,12 +162,10 @@ std::string VFS::resolve_case_insensitive(const std::string& base_dir, const std
                         entries[to_lower(fn)] = ent.path().string();
                     }
                 }
-                dit = dir_cache_.emplace(dir_s, std::move(entries)).first;
-            }
-            auto fit = dit->second.find(target_l);
-            if (fit != dit->second.end()) {
-                cur = fit->second;
-                matched = true;
+                auto fit = entries.find(target_l);
+                if (fit != entries.end()) { cur = fit->second; matched = true; }
+                std::lock_guard<std::mutex> lk(cache_mtx_);
+                dir_cache_.emplace(dir_s, std::move(entries));
             }
         } else {
             std::error_code ec;
@@ -154,18 +180,12 @@ std::string VFS::resolve_case_insensitive(const std::string& base_dir, const std
             }
         }
         if (!matched) {
+            all_matched = false;
             cur = direct;
-            if (!for_write) {
-                std::string rest;
-                while (std::getline(ss, rest, '/')) {
-                    if (!rest.empty() && rest != ".") cur /= rest;
-                }
-                break;
-            }
         }
     }
     std::string res = cur.string();
-    if (is_read_game) {
+    if (is_read_game && all_matched) {
         std::lock_guard<std::mutex> lk(cache_mtx_);
         path_cache_[cache_key] = res;
     }
@@ -182,8 +202,18 @@ std::string VFS::resolve_path(const std::string& win_path, bool for_write) const
     // Strip leading \\?\ if present
     if (p.rfind("//?/", 0) == 0) p = p.substr(4);
 
-    // Already an absolute macOS path inside save_root_ or game_root_ or /Users
-    if (p.rfind(save_root_, 0) == 0 || p.rfind(game_root_, 0) == 0 || p.rfind("/Users/", 0) == 0 || p.rfind("/tmp/", 0) == 0) {
+    // Already an absolute macOS path inside save_root_ or game_root_: resolve suffix case-insensitively (for case-sensitive APFS!)
+    if (!save_root_.empty() && p.rfind(save_root_, 0) == 0) {
+        std::string tail = p.substr(save_root_.size());
+        while (!tail.empty() && tail[0] == '/') tail.erase(tail.begin());
+        return tail.empty() ? save_root_ : resolve_case_insensitive(save_root_, tail, for_write);
+    }
+    if (!game_root_.empty() && p.rfind(game_root_, 0) == 0) {
+        std::string tail = p.substr(game_root_.size());
+        while (!tail.empty() && tail[0] == '/') tail.erase(tail.begin());
+        return tail.empty() ? game_root_ : resolve_case_insensitive(game_root_, tail, for_write);
+    }
+    if (p.rfind("/Users/", 0) == 0 || p.rfind("/tmp/", 0) == 0) {
         return p;
     }
 
@@ -239,6 +269,7 @@ void VFS::ensure_default_config(uint32_t width, uint32_t height) {
 
 std::string VFS::ini_get_string(const std::string& file, const std::string& section,
                                 const std::string& key, const std::string& def_val) const {
+    std::lock_guard<std::mutex> lk(ini_mtx_);
     std::string host = resolve_path(file, false);
     std::ifstream f(host);
     if (!f) return def_val;
@@ -250,7 +281,7 @@ std::string VFS::ini_get_string(const std::string& file, const std::string& sect
     while (std::getline(f, line)) {
         std::string t = trim(line);
         if (t.empty() || t[0] == ';' || t[0] == '#') continue;
-        if (t.front() == '[' && t.back() == ']') {
+        if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
             cur_sec = to_lower(trim(t.substr(1, t.size() - 2)));
             continue;
         }
@@ -275,6 +306,7 @@ int32_t VFS::ini_get_int(const std::string& file, const std::string& section,
 
 bool VFS::ini_write_string(const std::string& file, const std::string& section,
                            const std::string& key, const std::string& val) {
+    std::lock_guard<std::mutex> lk(ini_mtx_);
     std::string host = resolve_path(file, true);
     std::error_code ec;
     fs::create_directories(fs::path(host).parent_path(), ec);
@@ -291,7 +323,7 @@ bool VFS::ini_write_string(const std::string& file, const std::string& section,
         while (std::getline(f, line)) {
             std::string t = trim(line);
             if (t.empty() || t[0] == ';' || t[0] == '#') continue;
-            if (t.front() == '[' && t.back() == ']') {
+            if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
                 std::string orig = trim(t.substr(1, t.size() - 2));
                 cur_sec = to_lower(orig);
                 if (!sec_orig.count(cur_sec)) {
@@ -323,8 +355,7 @@ bool VFS::ini_write_string(const std::string& file, const std::string& section,
     }
     if (!updated) data[sec_l].emplace_back(key, val);
 
-    std::ofstream out(host);
-    if (!out) return false;
+    std::ostringstream out;
     for (const auto& sl : sec_order) {
         out << "[" << sec_orig[sl] << "]\n";
         for (const auto& kv : data[sl]) {
@@ -332,10 +363,11 @@ bool VFS::ini_write_string(const std::string& file, const std::string& section,
         }
         out << "\n";
     }
-    return true;
+    return write_file_atomic(host, out.str());
 }
 
 bool VFS::ini_delete_key(const std::string& file, const std::string& section, const std::string& key) {
+    std::lock_guard<std::mutex> lk(ini_mtx_);
     std::string host = resolve_path(file, true);
     std::vector<std::string> sec_order;
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> data;
@@ -347,7 +379,7 @@ bool VFS::ini_delete_key(const std::string& file, const std::string& section, co
         while (std::getline(f, line)) {
             std::string t = trim(line);
             if (t.empty() || t[0] == ';' || t[0] == '#') continue;
-            if (t.front() == '[' && t.back() == ']') {
+            if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
                 std::string orig = trim(t.substr(1, t.size() - 2));
                 cur_sec = to_lower(orig);
                 if (!sec_orig.count(cur_sec)) { sec_orig[cur_sec] = orig; sec_order.push_back(cur_sec); }
@@ -364,17 +396,17 @@ bool VFS::ini_delete_key(const std::string& file, const std::string& section, co
         auto& v = it->second;
         v.erase(std::remove_if(v.begin(), v.end(), [&](const auto& kv) { return to_lower(kv.first) == key_l; }), v.end());
     }
-    std::ofstream out(host);
-    if (!out) return false;
+    std::ostringstream out;
     for (const auto& sl : sec_order) {
         out << "[" << sec_orig[sl] << "]\n";
         for (const auto& kv : data[sl]) out << kv.first << "=" << kv.second << "\n";
         out << "\n";
     }
-    return true;
+    return write_file_atomic(host, out.str());
 }
 
 bool VFS::ini_delete_section(const std::string& file, const std::string& section) {
+    std::lock_guard<std::mutex> lk(ini_mtx_);
     std::string host = resolve_path(file, true);
     std::vector<std::string> sec_order;
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> data;
@@ -386,7 +418,7 @@ bool VFS::ini_delete_section(const std::string& file, const std::string& section
         while (std::getline(f, line)) {
             std::string t = trim(line);
             if (t.empty() || t[0] == ';' || t[0] == '#') continue;
-            if (t.front() == '[' && t.back() == ']') {
+            if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
                 std::string orig = trim(t.substr(1, t.size() - 2));
                 cur_sec = to_lower(orig);
                 if (!sec_orig.count(cur_sec)) { sec_orig[cur_sec] = orig; sec_order.push_back(cur_sec); }
@@ -399,17 +431,17 @@ bool VFS::ini_delete_section(const std::string& file, const std::string& section
     }
     std::string sec_l = to_lower(section);
     sec_order.erase(std::remove(sec_order.begin(), sec_order.end(), sec_l), sec_order.end());
-    std::ofstream out(host);
-    if (!out) return false;
+    std::ostringstream out;
     for (const auto& sl : sec_order) {
         out << "[" << sec_orig[sl] << "]\n";
         for (const auto& kv : data[sl]) out << kv.first << "=" << kv.second << "\n";
         out << "\n";
     }
-    return true;
+    return write_file_atomic(host, out.str());
 }
 
 std::vector<std::string> VFS::ini_get_section_names(const std::string& file) const {
+    std::lock_guard<std::mutex> lk(ini_mtx_);
     std::vector<std::string> names;
     std::string host = resolve_path(file, false);
     std::ifstream f(host);
@@ -426,6 +458,7 @@ std::vector<std::string> VFS::ini_get_section_names(const std::string& file) con
 }
 
 std::vector<std::string> VFS::ini_get_section(const std::string& file, const std::string& section) const {
+    std::lock_guard<std::mutex> lk(ini_mtx_);
     std::vector<std::string> entries;
     std::string host = resolve_path(file, false);
     std::ifstream f(host);
@@ -435,7 +468,7 @@ std::vector<std::string> VFS::ini_get_section(const std::string& file, const std
     std::string line;
     while (std::getline(f, line)) {
         std::string t = trim(line);
-        if (t.empty() || t[0] == ';') continue;
+        if (t.empty() || t[0] == ';' || t[0] == '#') continue;
         if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
             cur_sec = to_lower(trim(t.substr(1, t.size() - 2)));
             continue;
@@ -454,6 +487,7 @@ std::vector<std::string> VFS::ini_get_section(const std::string& file, const std
 
 bool VFS::ini_write_section(const std::string& file, const std::string& section,
                             const std::vector<std::string>& entries) {
+    std::lock_guard<std::mutex> lk(ini_mtx_);
     std::string host = resolve_path(file, true);
     std::error_code ec;
     fs::create_directories(fs::path(host).parent_path(), ec);
@@ -466,7 +500,7 @@ bool VFS::ini_write_section(const std::string& file, const std::string& section,
         std::string cur_sec, line;
         while (std::getline(f, line)) {
             std::string t = trim(line);
-            if (t.empty() || t[0] == ';') continue;
+            if (t.empty() || t[0] == ';' || t[0] == '#') continue;
             if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
                 std::string orig = trim(t.substr(1, t.size() - 2));
                 cur_sec = to_lower(orig);
@@ -486,14 +520,13 @@ bool VFS::ini_write_section(const std::string& file, const std::string& section,
     }
     data[sec_l] = entries;
 
-    std::ofstream out(host);
-    if (!out) return false;
+    std::ostringstream out;
     for (const auto& sl : sec_order) {
         out << "[" << sec_orig[sl] << "]\n";
         for (const auto& entry : data[sl]) out << entry << "\n";
         out << "\n";
     }
-    return true;
+    return write_file_atomic(host, out.str());
 }
 
 }  // namespace bp::win32

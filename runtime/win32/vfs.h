@@ -44,6 +44,7 @@ private:
     std::string game_root_;
     std::string save_root_;
     mutable std::mutex cache_mtx_;
+    mutable std::mutex ini_mtx_;
     mutable std::unordered_map<std::string, std::string> path_cache_;
     mutable std::unordered_map<std::string, std::unordered_map<std::string, std::string>> dir_cache_;
 };

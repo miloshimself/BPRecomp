@@ -20,8 +20,13 @@ namespace fs = std::filesystem;
 
 namespace {
 
+struct RegValue {
+    uint32_t type = 1u; // REG_SZ
+    std::vector<uint8_t> data;
+};
+
 std::mutex g_reg_mtx;
-std::map<std::string, std::map<std::string, std::string>> g_registry;
+std::map<std::string, std::map<std::string, RegValue>> g_registry;
 bool g_reg_inited = false;
 
 std::string to_lower(std::string s) {
@@ -29,16 +34,38 @@ std::string to_lower(std::string s) {
     return s;
 }
 
+RegValue make_reg_sz(const std::string& s) {
+    RegValue v;
+    v.type = 1u;
+    v.data.assign(s.begin(), s.end());
+    v.data.push_back(0);
+    return v;
+}
+
+std::string resolve_reg_key_path(uint32_t hkey_va, const std::string& sub_raw) {
+    std::string sub = to_lower(sub_raw);
+    while (!sub.empty() && sub.front() == '\\') sub.erase(sub.begin());
+    while (!sub.empty() && sub.back() == '\\') sub.pop_back();
+    if (hkey_va < 0x80000000u) {
+        if (auto ph = HandleTable::instance().get(hkey_va)) {
+            if (ph->kind == HandleKind::RegKey && !ph->reg_path.empty()) {
+                return sub.empty() ? ph->reg_path : (ph->reg_path + "\\" + sub);
+            }
+        }
+    }
+    return sub;
+}
+
 void ensure_registry() {
     if (g_reg_inited) return;
     g_reg_inited = true;
     std::string base = "software\\ea games\\burnout(tm) paradise the ultimate box";
-    g_registry[base]["install dir"] = "C:\\BurnoutParadise\\";
-    g_registry[base]["language"] = "English";
-    g_registry[base]["locale"] = "en_US";
-    g_registry[base]["cd drive"] = "C:\\";
+    g_registry[base]["install dir"] = make_reg_sz("C:\\BurnoutParadise\\");
+    g_registry[base]["language"] = make_reg_sz("English");
+    g_registry[base]["locale"] = make_reg_sz("en_US");
+    g_registry[base]["cd drive"] = make_reg_sz("C:\\");
     std::string ea = "software\\electronic arts\\ea games\\burnout(tm) paradise the ultimate box\\ergc";
-    g_registry[ea][""] = "BPUB-MACOS-RECOMP-0000";
+    g_registry[ea][""] = make_reg_sz("BPUB-MACOS-RECOMP-0000");
 }
 
 // Minimal WMI COM bridge so Burnout's IsXInputDevice (func_007EA300) recognizes
@@ -47,113 +74,140 @@ constexpr uint8_t kCLSID_WbemLocator[16] = {
     0x11, 0xF8, 0x90, 0x45, 0x3A, 0x1D, 0xD0, 0x11,
     0x89, 0x1F, 0x00, 0xAA, 0x00, 0x4B, 0x2E, 0x24
 };
+std::once_flag g_wmi_once;
 uint32_t g_vt_wbem_locator = 0;
 uint32_t g_vt_wbem_services = 0;
 uint32_t g_vt_wbem_enum = 0;
 uint32_t g_vt_wbem_obj = 0;
+uint32_t g_singleton_wbem_loc = 0;
+uint32_t g_singleton_wbem_svc = 0;
+uint32_t g_singleton_wbem_obj = 0;
 std::mutex g_wmi_mtx;
 std::unordered_map<uint32_t, bool> g_wmi_enum_done;
 
 uint32_t alloc_wmi_bstr(const std::string& s) {
     uint32_t n = static_cast<uint32_t>(s.size());
     uint32_t b = GuestMemory::instance().heap_alloc(4u + (n + 1u) * 2u, true);
+    if (!b) return 0u;
     mem_w32(b, n * 2u);
     write_guest_wstr(b + 4u, n + 1u, s);
     return b + 4u;
 }
 
 void init_wmi_vtables() {
-    if (g_vt_wbem_locator) return;
-    auto& d = Dispatch::instance();
-    auto stub_ok = d.register_com_thunk("WMI::StubOK", [](X86Context* c) { ret_stdcall(c, 1, 0u); });
-    auto stub_rel = d.register_com_thunk("WMI::Release", [](X86Context* c) { ret_stdcall(c, 1, 0u); });
-    auto make_vt = [&](uint32_t n) {
-        uint32_t vt = GuestMemory::instance().alloc_com_mem(n * 4u, 16u);
-        for (uint32_t i = 0; i < n; ++i) mem_w32(vt + i * 4u, stub_ok);
-        mem_w32(vt + 0x08, stub_rel);
-        return vt;
-    };
-
-    // IWbemClassObject (slot 4 = Get(this, wszName, lFlags, pVal, pType, plFlavor))
-    g_vt_wbem_obj = make_vt(8);
-    mem_w32(g_vt_wbem_obj + 0x10, d.register_com_thunk("IWbemClassObject::Get", [](X86Context* c) {
-        std::string prop = to_lower(read_guest_wstr_utf8(stack_arg(c, 1)));
-        uint32_t pval = stack_arg(c, 3);
-        if (pval && prop == "deviceid") {
-            std::memset(g_mem + pval, 0, 16);
-            mem_w16(pval + 0, 8u); // VT_BSTR
-            mem_w32(pval + 8, alloc_wmi_bstr("HID\\VID_045E&PID_028E&IG_00"));
-            ret_stdcall(c, 6, 0u);
-            return;
-        }
-        ret_stdcall(c, 6, 0x80041002u); // WBEM_E_NOT_FOUND
-    }));
-
-    // IEnumWbemClassObject (slot 4 = Next(this, lTimeout, uCount, apObjects, puReturned))
-    g_vt_wbem_enum = make_vt(8);
-    mem_w32(g_vt_wbem_enum + 0x10, d.register_com_thunk("IEnumWbemClassObject::Next", [](X86Context* c) {
-        uint32_t self = stack_arg(c, 0);
-        uint32_t ucount = stack_arg(c, 2);
-        uint32_t apobjs = stack_arg(c, 3);
-        uint32_t puret = stack_arg(c, 4);
-        std::lock_guard<std::mutex> lk(g_wmi_mtx);
-        if (!g_wmi_enum_done[self] && ucount >= 1 && apobjs) {
-            g_wmi_enum_done[self] = true;
-            uint32_t obj = GuestMemory::instance().alloc_com_mem(16u, 16u);
-            mem_w32(obj, g_vt_wbem_obj);
-            mem_w32(apobjs, obj);
-            if (puret) mem_w32(puret, 1u);
-            ret_stdcall(c, 5, 0u); // WBEM_S_NO_ERROR
-            return;
-        }
-        if (puret) mem_w32(puret, 0u);
-        ret_stdcall(c, 5, 1u); // WBEM_S_FALSE
-    }));
-
-    // IWbemServices (slot 18 = CreateInstanceEnum(this, strFilter, lFlags, pCtx, ppEnum))
-    g_vt_wbem_services = make_vt(24);
-    mem_w32(g_vt_wbem_services + 0x48, d.register_com_thunk("IWbemServices::CreateInstanceEnum", [](X86Context* c) {
-        std::string cls = to_lower(read_guest_wstr_utf8(stack_arg(c, 1)));
-        uint32_t ppenum = stack_arg(c, 4);
-        if (ppenum) mem_w32(ppenum, 0);
-        if (ppenum && cls == "win32_pnpentity") {
-            uint32_t en = GuestMemory::instance().alloc_com_mem(16u, 16u);
-            mem_w32(en, g_vt_wbem_enum);
-            {
-                std::lock_guard<std::mutex> lk(g_wmi_mtx);
-                g_wmi_enum_done[en] = false;
+    std::call_once(g_wmi_once, []() {
+        auto& d = Dispatch::instance();
+        auto stub_qi = d.register_com_thunk("WMI::QI", [](X86Context* c) {
+            uint32_t ppv = stack_arg(c, 2);
+            if (ppv) mem_w32(ppv, 0);
+            ret_stdcall(c, 3, 0x80004002u); // E_NOINTERFACE
+        });
+        auto stub_ok = d.register_com_thunk("WMI::StubOK", [](X86Context* c) { ret_stdcall(c, 1, 0u); });
+        auto stub_rel = d.register_com_thunk("WMI::Release", [](X86Context* c) {
+            uint32_t self = stack_arg(c, 0);
+            if (self && self != g_singleton_wbem_loc && self != g_singleton_wbem_svc && self != g_singleton_wbem_obj) {
+                bool was_enum = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_wmi_mtx);
+                    was_enum = (g_wmi_enum_done.erase(self) > 0);
+                }
+                if (was_enum) GuestMemory::instance().heap_free(self);
             }
-            mem_w32(ppenum, en);
-            ret_stdcall(c, 5, 0u);
-            return;
-        }
-        ret_stdcall(c, 5, 0x80041002u);
-    }));
+            ret_stdcall(c, 1, 0u);
+        });
+        auto make_vt = [&](uint32_t n) {
+            uint32_t vt = GuestMemory::instance().alloc_com_mem(n * 4u, 16u);
+            for (uint32_t i = 0; i < n; ++i) mem_w32(vt + i * 4u, stub_ok);
+            mem_w32(vt + 0x00, stub_qi);
+            mem_w32(vt + 0x08, stub_rel);
+            return vt;
+        };
 
-    // IWbemLocator (slot 3 = ConnectServer(this, ns, user, pw, loc, flags, auth, ctx, ppNamespace))
-    g_vt_wbem_locator = make_vt(4);
-    mem_w32(g_vt_wbem_locator + 0x0C, d.register_com_thunk("IWbemLocator::ConnectServer", [](X86Context* c) {
-        uint32_t ppns = stack_arg(c, 8);
-        if (!ppns) { ret_stdcall(c, 9, 0x80004003u); return; }
-        uint32_t svc = GuestMemory::instance().alloc_com_mem(16u, 16u);
-        mem_w32(svc, g_vt_wbem_services);
-        mem_w32(ppns, svc);
-        ret_stdcall(c, 9, 0u);
-    }));
+        // IWbemClassObject (slot 4 = Get(this, wszName, lFlags, pVal, pType, plFlavor))
+        g_vt_wbem_obj = make_vt(8);
+        mem_w32(g_vt_wbem_obj + 0x10, d.register_com_thunk("IWbemClassObject::Get", [](X86Context* c) {
+            std::string prop = to_lower(read_guest_wstr_utf8(stack_arg(c, 1)));
+            uint32_t pval = stack_arg(c, 3);
+            if (pval && prop == "deviceid") {
+                std::memset(g_mem + pval, 0, 16);
+                mem_w16(pval + 0, 8u); // VT_BSTR
+                mem_w32(pval + 8, alloc_wmi_bstr("HID\\VID_045E&PID_028E&IG_00"));
+                ret_stdcall(c, 6, 0u);
+                return;
+            }
+            ret_stdcall(c, 6, 0x80041002u); // WBEM_E_NOT_FOUND
+        }));
+
+        // IEnumWbemClassObject (slot 4 = Next(this, lTimeout, uCount, apObjects, puReturned))
+        g_vt_wbem_enum = make_vt(8);
+        mem_w32(g_vt_wbem_enum + 0x10, d.register_com_thunk("IEnumWbemClassObject::Next", [](X86Context* c) {
+            uint32_t self = stack_arg(c, 0);
+            uint32_t ucount = stack_arg(c, 2);
+            uint32_t apobjs = stack_arg(c, 3);
+            uint32_t puret = stack_arg(c, 4);
+            std::lock_guard<std::mutex> lk(g_wmi_mtx);
+            if (!g_wmi_enum_done[self] && ucount >= 1 && apobjs) {
+                g_wmi_enum_done[self] = true;
+                mem_w32(apobjs, g_singleton_wbem_obj);
+                if (puret) mem_w32(puret, 1u);
+                ret_stdcall(c, 5, 0u); // WBEM_S_NO_ERROR
+                return;
+            }
+            if (puret) mem_w32(puret, 0u);
+            ret_stdcall(c, 5, 1u); // WBEM_S_FALSE
+        }));
+
+        // IWbemServices (slot 18 = CreateInstanceEnum(this, strFilter, lFlags, pCtx, ppEnum))
+        g_vt_wbem_services = make_vt(24);
+        mem_w32(g_vt_wbem_services + 0x48, d.register_com_thunk("IWbemServices::CreateInstanceEnum", [](X86Context* c) {
+            std::string cls = to_lower(read_guest_wstr_utf8(stack_arg(c, 1)));
+            uint32_t ppenum = stack_arg(c, 4);
+            if (ppenum) mem_w32(ppenum, 0);
+            if (ppenum && cls == "win32_pnpentity") {
+                uint32_t en = GuestMemory::instance().heap_alloc(16u, true);
+                if (!en) { ret_stdcall(c, 5, 0x8007000Eu); return; }
+                mem_w32(en, g_vt_wbem_enum);
+                {
+                    std::lock_guard<std::mutex> lk(g_wmi_mtx);
+                    g_wmi_enum_done[en] = false;
+                }
+                mem_w32(ppenum, en);
+                ret_stdcall(c, 5, 0u);
+                return;
+            }
+            ret_stdcall(c, 5, 0x80041002u);
+        }));
+
+        // IWbemLocator (slot 3 = ConnectServer(this, ns, user, pw, loc, flags, auth, ctx, ppNamespace))
+        g_vt_wbem_locator = make_vt(4);
+        mem_w32(g_vt_wbem_locator + 0x0C, d.register_com_thunk("IWbemLocator::ConnectServer", [](X86Context* c) {
+            uint32_t ppns = stack_arg(c, 8);
+            if (!ppns) { ret_stdcall(c, 9, 0x80004003u); return; }
+            mem_w32(ppns, g_singleton_wbem_svc);
+            ret_stdcall(c, 9, 0u);
+        }));
+
+        g_singleton_wbem_loc = GuestMemory::instance().alloc_com_mem(16u, 16u);
+        mem_w32(g_singleton_wbem_loc, g_vt_wbem_locator);
+        g_singleton_wbem_svc = GuestMemory::instance().alloc_com_mem(16u, 16u);
+        mem_w32(g_singleton_wbem_svc, g_vt_wbem_services);
+        g_singleton_wbem_obj = GuestMemory::instance().alloc_com_mem(16u, 16u);
+        mem_w32(g_singleton_wbem_obj, g_vt_wbem_obj);
+    });
 }
 
 }  // namespace
 
 void register_advapi_shell_com() {
     auto& d = Dispatch::instance();
-    auto adv = [&](const char* n, ThunkHandler h) { d.register_import("ADVAPI32.dll", n, h); };
-    auto sh  = [&](const char* n, ThunkHandler h) { d.register_import("SHELL32.dll", n, h); };
-    auto ole = [&](const char* n, ThunkHandler h) { d.register_import("ole32.dll", n, h); };
-    auto oa  = [&](const char* n, ThunkHandler h) { d.register_import("OLEAUT32.dll", n, h); };
+    auto adv = [&](const char* n, auto&& h) { d.register_import("ADVAPI32.dll", n, std::forward<decltype(h)>(h)); };
+    auto sh  = [&](const char* n, auto&& h) { d.register_import("SHELL32.dll", n, std::forward<decltype(h)>(h)); };
+    auto ole = [&](const char* n, auto&& h) { d.register_import("ole32.dll", n, std::forward<decltype(h)>(h)); };
+    auto oa  = [&](const char* n, auto&& h) { d.register_import("OLEAUT32.dll", n, std::forward<decltype(h)>(h)); };
 
     // ---- ADVAPI32: Registry ----
     adv("RegOpenKeyExA", [](X86Context* c) {
-        std::string sub = to_lower(read_guest_cstr(stack_arg(c, 1)));
+        std::string sub = resolve_reg_key_path(stack_arg(c, 0), read_guest_cstr(stack_arg(c, 1)));
         uint32_t out_va = stack_arg(c, 4);
         std::lock_guard<std::mutex> lk(g_reg_mtx);
         ensure_registry();
@@ -168,7 +222,7 @@ void register_advapi_shell_com() {
         ret_stdcall(c, 5, 2); // ERROR_FILE_NOT_FOUND
     });
     adv("RegCreateKeyExA", [](X86Context* c) {
-        std::string sub = to_lower(read_guest_cstr(stack_arg(c, 1)));
+        std::string sub = resolve_reg_key_path(stack_arg(c, 0), read_guest_cstr(stack_arg(c, 1)));
         uint32_t out_va = stack_arg(c, 7), disp_va = stack_arg(c, 8);
         std::lock_guard<std::mutex> lk(g_reg_mtx);
         ensure_registry();
@@ -192,25 +246,31 @@ void register_advapi_shell_com() {
         if (kit == g_registry.end()) { ret_stdcall(c, 6, 2); return; }
         auto vit = kit->second.find(val_nm);
         if (vit == kit->second.end()) { ret_stdcall(c, 6, 2); return; }
-        const std::string& val = vit->second;
-        if (type_va) mem_w32(type_va, 1u); // REG_SZ
-        uint32_t need = static_cast<uint32_t>(val.size() + 1);
+        const RegValue& rv = vit->second;
+        if (type_va) mem_w32(type_va, rv.type);
+        uint32_t need = static_cast<uint32_t>(rv.data.size());
         uint32_t cap = cb_va ? mem_r32(cb_va) : 0;
         if (cb_va) mem_w32(cb_va, need);
         if (data_va) {
             if (cap < need) { ret_stdcall(c, 6, 234u); return; } // ERROR_MORE_DATA
-            std::memcpy(g_mem + data_va, val.data(), val.size());
-            g_mem[data_va + val.size()] = 0;
+            if (need > 0) std::memcpy(g_mem + data_va, rv.data.data(), need);
         }
         ret_stdcall(c, 6, 0);
     });
     adv("RegSetValueExA", [](X86Context* c) {
         auto h = HandleTable::instance().get(stack_arg(c, 0));
         std::string val_nm = to_lower(read_guest_cstr(stack_arg(c, 1)));
-        uint32_t data_va = stack_arg(c, 4), cb = stack_arg(c, 5);
+        uint32_t type = stack_arg(c, 3), data_va = stack_arg(c, 4), cb = stack_arg(c, 5);
         if (h && h->kind == HandleKind::RegKey && data_va && cb > 0) {
             std::lock_guard<std::mutex> lk(g_reg_mtx);
-            g_registry[h->reg_path][val_nm] = read_guest_cstr(data_va, cb);
+            ensure_registry();
+            RegValue rv;
+            rv.type = type;
+            rv.data.assign(g_mem + data_va, g_mem + data_va + cb);
+            if ((type == 1u || type == 2u) && (rv.data.empty() || rv.data.back() != 0)) {
+                rv.data.push_back(0);
+            }
+            g_registry[h->reg_path][val_nm] = std::move(rv);
         }
         ret_stdcall(c, 6, 0);
     });
@@ -218,9 +278,34 @@ void register_advapi_shell_com() {
         HandleTable::instance().close(stack_arg(c, 0));
         ret_stdcall(c, 1, 0);
     });
-    adv("RegDeleteValueA", [](X86Context* c) { ret_stdcall(c, 2, 0); });
-    adv("RegDeleteKeyA", [](X86Context* c) { ret_stdcall(c, 2, 0); });
-    adv("RegQueryInfoKeyA", [](X86Context* c) { ret_stdcall(c, 12, 0); });
+    adv("RegDeleteValueA", [](X86Context* c) {
+        auto h = HandleTable::instance().get(stack_arg(c, 0));
+        std::string val_nm = to_lower(read_guest_cstr(stack_arg(c, 1)));
+        if (h && h->kind == HandleKind::RegKey) {
+            std::lock_guard<std::mutex> lk(g_reg_mtx);
+            auto kit = g_registry.find(h->reg_path);
+            if (kit != g_registry.end() && kit->second.erase(val_nm) > 0) {
+                ret_stdcall(c, 2, 0);
+                return;
+            }
+        }
+        ret_stdcall(c, 2, 2); // ERROR_FILE_NOT_FOUND
+    });
+    adv("RegDeleteKeyA", [](X86Context* c) {
+        std::string sub = resolve_reg_key_path(stack_arg(c, 0), read_guest_cstr(stack_arg(c, 1)));
+        std::lock_guard<std::mutex> lk(g_reg_mtx);
+        ret_stdcall(c, 2, g_registry.erase(sub) ? 0u : 2u);
+    });
+    adv("RegQueryInfoKeyA", [](X86Context* c) {
+        // Zero all non-null DWORD / FILETIME out-pointers so callers never see uninitialized stack garbage
+        for (uint32_t idx : {2u, 4u, 5u, 6u, 7u, 8u, 9u, 10u}) {
+            uint32_t p = stack_arg(c, idx);
+            if (p) mem_w32(p, 0);
+        }
+        uint32_t pft = stack_arg(c, 11);
+        if (pft) mem_w64(pft, 0);
+        ret_stdcall(c, 12, 0);
+    });
     adv("RegEnumKeyExA", [](X86Context* c) { ret_stdcall(c, 8, 259); }); // ERROR_NO_MORE_ITEMS
 
     // ---- ADVAPI32: Crypto ----
@@ -248,13 +333,17 @@ void register_advapi_shell_com() {
     adv("CryptHashData", [](X86Context* c) {
         auto h = HandleTable::instance().get(stack_arg(c, 0));
         uint32_t data = stack_arg(c, 1), len = stack_arg(c, 2);
-        if (h && data && len) h->hash_data.insert(h->hash_data.end(), g_mem + data, g_mem + data + len);
+        if (h && data && len) {
+            std::lock_guard<std::mutex> lk(h->mtx);
+            h->hash_data.insert(h->hash_data.end(), g_mem + data, g_mem + data + len);
+        }
         ret_stdcall(c, 4, 1);
     });
     adv("CryptGetHashParam", [](X86Context* c) {
         auto h = HandleTable::instance().get(stack_arg(c, 0));
         uint32_t param = stack_arg(c, 1), data = stack_arg(c, 2), len_va = stack_arg(c, 3);
         if (!h) { ret_stdcall(c, 5, 0); return; }
+        std::lock_guard<std::mutex> lk(h->mtx);
         bool is_sha1 = (h->hash_alg == 0x8004u);
         uint32_t dlen = is_sha1 ? 20u : 16u;
         if (param == 4) { // HP_HASHSIZE
@@ -264,17 +353,25 @@ void register_advapi_shell_com() {
             return;
         }
         if (param == 2) { // HP_HASHVAL
-            uint8_t digest[20]{};
-            if (is_sha1) {
-                CC_SHA1(h->hash_data.data(), static_cast<CC_LONG>(h->hash_data.size()), digest);
-            } else {
-                #pragma clang diagnostic push
-                #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                CC_MD5(h->hash_data.data(), static_cast<CC_LONG>(h->hash_data.size()), digest);
-                #pragma clang diagnostic pop
-            }
-            if (data) std::memcpy(g_mem + data, digest, dlen);
+            uint32_t cap = len_va ? mem_r32(len_va) : dlen;
             if (len_va) mem_w32(len_va, dlen);
+            if (data && cap < dlen) {
+                set_last_error(c, 234u); // ERROR_MORE_DATA
+                ret_stdcall(c, 5, 0);
+                return;
+            }
+            if (data) {
+                uint8_t digest[20]{};
+                if (is_sha1) {
+                    CC_SHA1(h->hash_data.data(), static_cast<CC_LONG>(h->hash_data.size()), digest);
+                } else {
+                    #pragma clang diagnostic push
+                    #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                    CC_MD5(h->hash_data.data(), static_cast<CC_LONG>(h->hash_data.size()), digest);
+                    #pragma clang diagnostic pop
+                }
+                std::memcpy(g_mem + data, digest, dlen);
+            }
             ret_stdcall(c, 5, 1);
             return;
         }
@@ -341,9 +438,7 @@ void register_advapi_shell_com() {
             }
             if (std::memcmp(g_mem + clsid_va, kCLSID_WbemLocator, 16) == 0) {
                 init_wmi_vtables();
-                uint32_t loc = GuestMemory::instance().alloc_com_mem(16u, 16u);
-                mem_w32(loc, g_vt_wbem_locator);
-                if (out_va) mem_w32(out_va, loc);
+                if (out_va) mem_w32(out_va, g_singleton_wbem_loc);
                 ret_stdcall(c, 5, 0u);
                 return;
             }
@@ -378,6 +473,7 @@ void register_advapi_shell_com() {
     oa("Ordinal_4", [](X86Context* c) { // SysAllocStringLen
         uint32_t src = stack_arg(c, 0), len = stack_arg(c, 1);
         uint32_t b = GuestMemory::instance().heap_alloc(4 + (len + 1) * 2, true);
+        if (!b) { ret_stdcall(c, 2, 0u); return; }
         mem_w32(b, len * 2);
         if (src && len) std::memcpy(g_mem + b + 4, g_mem + src, len * 2);
         ret_stdcall(c, 2, b + 4);
@@ -412,13 +508,13 @@ void register_advapi_shell_com() {
         }
         ret_stdcall(c, 1, 0);
     });
-    oa("Ordinal_19", [](X86Context* c) { ret_stdcall(c, 1, 0); });  // SafeArrayDestroy
+    oa("Ordinal_19", [](X86Context* c) { ret_stdcall(c, 3, 0x80004005u); });  // SafeArrayGetUBound(psa, nDim, plUbound)
     oa("Ordinal_20", [](X86Context* c) { ret_stdcall(c, 3, 0x80004005u); });
     oa("Ordinal_25", [](X86Context* c) { ret_stdcall(c, 3, 0x80004005u); });
     oa("Ordinal_161", [](X86Context* c) { ret_stdcall(c, 2, 0x80004005u); });
     oa("Ordinal_162", [](X86Context* c) { ret_stdcall(c, 5, 0x80004005u); });
     oa("Ordinal_277", [](X86Context* c) { ret_stdcall(c, 4, 0x80004005u); });
-    oa("Ordinal_420", [](X86Context* c) { ret_stdcall(c, 4, 0x80004005u); });
+    oa("Ordinal_420", [](X86Context* c) { ret_stdcall(c, 3, 0x80004005u); });  // OleCreateFontIndirect(lpFontDesc, riid, lplpvObj)
 
     // ---- RPCRT4 / POWRPROF / NETAPI32 / Secur32 / CRYPT32 ----
     d.register_import("RPCRT4.dll", "UuidToStringA", [](X86Context* c) {
@@ -436,6 +532,7 @@ void register_advapi_shell_com() {
         }
         if (out) {
             uint32_t str_va = GuestMemory::instance().heap_alloc(40u, true);
+            if (!str_va) { mem_w32(out, 0); ret_stdcall(c, 2, 14u); return; }
             write_guest_cstr(str_va, 40u, buf);
             mem_w32(out, str_va);
         }
@@ -470,12 +567,10 @@ void register_advapi_shell_com() {
             } else if (cmd == 0x33u && buf_va && buf_len >= 6) {
                 // NCBASTAT: populate ADAPTER_STATUS::adapter_address[6] with real NIC MAC
                 static uint8_t s_mac[6] = {0x02, 0x42, 0x50, 0x4D, 0x41, 0x43};
-                static bool s_mac_queried = false;
-                if (!s_mac_queried) {
-                    s_mac_queried = true;
+                static std::once_flag s_mac_once;
+                std::call_once(s_mac_once, []() {
                     struct ifaddrs* ifa = nullptr;
                     if (::getifaddrs(&ifa) == 0 && ifa) {
-                        bool got_en0 = false;
                         bool got_any = false;
                         for (struct ifaddrs* p = ifa; p; p = p->ifa_next) {
                             if (!p->ifa_addr || p->ifa_addr->sa_family != AF_LINK) continue;
@@ -490,13 +585,12 @@ void register_advapi_shell_com() {
                             if (is_en0 || !got_any) {
                                 std::memcpy(s_mac, addr, 6);
                                 got_any = true;
-                                if (is_en0) { got_en0 = true; break; }
+                                if (is_en0) break;
                             }
                         }
-                        (void)got_en0;
                         ::freeifaddrs(ifa);
                     }
-                }
+                });
                 std::memset(g_mem + buf_va, 0, buf_len);
                 std::memcpy(g_mem + buf_va, s_mac, 6);
             }

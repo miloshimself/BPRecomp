@@ -31,9 +31,14 @@ std::string make_key(const std::string& dll, const std::string& func) {
     return lower_str(dll) + "!" + func;
 }
 
-// Flat direct-indexed table over .text for O(1) indirect call/jump dispatch
-std::vector<BpFunc> g_text_table;
-const BpFunc* g_text_ptr = nullptr;
+// Compact L2-resident open-addressed hash table over .text (131072 slots = 2 MiB, ~25% load for 32.9K funcs)
+constexpr uint32_t kTextHashSize = 131072u;
+constexpr uint32_t kTextHashMask = kTextHashSize - 1u;
+struct TextHashSlot {
+    uint32_t va;
+    BpFunc fn;
+};
+TextHashSlot g_text_hash[kTextHashSize];
 uint32_t g_text_base = 0;
 uint32_t g_text_span = 0;
 
@@ -50,6 +55,7 @@ std::mutex g_thunk_mtx;
 std::unordered_map<std::string, ThunkHandler> g_import_handlers;
 std::unordered_map<std::string, BpFunc> g_import_raw_handlers;
 std::vector<ThunkRecord> g_iat_thunks;
+BpFunc g_com_raw_fns[kMaxComThunks] = {};
 ThunkRecord g_com_thunks[kMaxComThunks];
 std::atomic<uint32_t> g_com_thunk_count{0};
 ThunkRecord g_dyn_thunks[kMaxDynThunks];
@@ -132,17 +138,21 @@ void Dispatch::init() {
             std::fprintf(stderr, "[AUDIT] Runtime IAT/COM call telemetry enabled (BP_AUDIT=1)\n");
         }
     }
-    // 1. Build O(1) flat dispatch table covering [g_recomp_text_start, g_recomp_text_end)
+    // 1. Build L2-resident open-addressed dispatch hash table covering [g_recomp_text_start, g_recomp_text_end)
     g_text_base = g_recomp_text_start;
     g_text_span = g_recomp_text_end - g_recomp_text_start;
-    g_text_table.assign(g_text_span, nullptr);
+    std::memset(g_text_hash, 0, sizeof(g_text_hash));
     for (size_t i = 0; i < g_recomp_func_count; ++i) {
         uint32_t va = g_recomp_funcs[i].va;
-        if (va >= g_text_base && va < g_text_base + g_text_span) {
-            g_text_table[va - g_text_base] = g_recomp_funcs[i].fn;
+        BpFunc fn = g_recomp_funcs[i].fn;
+        if (va >= g_text_base && va < g_text_base + g_text_span && fn) {
+            uint32_t h = (va * 0x9E3779B1u) >> 15;
+            while (g_text_hash[h & kTextHashMask].va != 0u && g_text_hash[h & kTextHashMask].va != va) {
+                ++h;
+            }
+            g_text_hash[h & kTextHashMask] = {va, fn};
         }
     }
-    g_text_ptr = g_text_table.data();
 
     // 2. Wire all IAT slots in guest memory to synthetic 0xFE000000+idx thunks
     g_iat_thunks.clear();
@@ -181,6 +191,7 @@ uint32_t Dispatch::register_com_thunk_fn(const std::string& name, ThunkHandler h
         std::fprintf(stderr, "[FATAL] COM thunk table overflow (%u)\n", idx);
         return 0;
     }
+    g_com_raw_fns[idx] = nullptr;
     g_com_thunks[idx] = ThunkRecord{name, nullptr, std::move(handler)};
     g_com_thunk_count.store(idx + 1u, std::memory_order_release);
     return THUNK_COM_BASE + idx;
@@ -193,6 +204,7 @@ uint32_t Dispatch::register_com_thunk_raw(const std::string& name, BpFunc raw_fn
         std::fprintf(stderr, "[FATAL] COM thunk table overflow (%u)\n", idx);
         return 0;
     }
+    g_com_raw_fns[idx] = raw_fn;
     g_com_thunks[idx] = ThunkRecord{name, raw_fn, nullptr};
     g_com_thunk_count.store(idx + 1u, std::memory_order_release);
     return THUNK_COM_BASE + idx;
@@ -242,7 +254,13 @@ void Dispatch::register_dynamic_func(uint32_t va, BpFunc fn) {
 
 BpFunc Dispatch::lookup_func(uint32_t va) const {
     if (va >= g_text_base && va < g_text_base + g_text_span) {
-        return g_text_table[va - g_text_base];
+        uint32_t h = (va * 0x9E3779B1u) >> 15;
+        for (;;) {
+            const TextHashSlot& s = g_text_hash[h & kTextHashMask];
+            if (s.va == va) return s.fn;
+            if (s.va == 0u) return nullptr;
+            ++h;
+        }
     }
     std::lock_guard<std::mutex> lk(g_dyn_func_mtx);
     auto it = g_dyn_funcs.find(va);
@@ -250,13 +268,18 @@ BpFunc Dispatch::lookup_func(uint32_t va) const {
 }
 
 static inline void dispatch_call_fast(X86Context* ctx, uint32_t va) {
-    // 1. Recompiled game function (hottest path: single unsigned range check + raw table pointer)
+    // 1. Recompiled game function (hottest path: L2-resident 2 MiB open-addressed hash table)
     uint32_t text_off = va - g_text_base;
     if (__builtin_expect(text_off < g_text_span, 1)) {
-        BpFunc fn = g_text_ptr[text_off];
-        if (__builtin_expect(fn != nullptr, 1)) {
-            fn(ctx);
-            return;
+        uint32_t h = (va * 0x9E3779B1u) >> 15;
+        for (;;) {
+            const TextHashSlot& s = g_text_hash[h & kTextHashMask];
+            if (__builtin_expect(s.va == va, 1)) {
+                s.fn(ctx);
+                return;
+            }
+            if (__builtin_expect(s.va == 0u, 1)) break;
+            ++h;
         }
         uint32_t ret_va = mem_r32(ctx->esp);
         std::fprintf(stderr, "[FATAL] Indirect call to unmapped .text VA 0x%08X (from 0x%08X)\n", va, ret_va);
@@ -264,9 +287,16 @@ static inline void dispatch_call_fast(X86Context* ctx, uint32_t va) {
         return;
     }
 
-    // 2. Synthetic COM vtable method thunk (second hottest path: D3D9 render loop)
+    // 2. Synthetic COM vtable method thunk (second hottest path: dense 32 KiB raw_fn table)
     uint32_t com_idx = va - THUNK_COM_BASE;
     if (__builtin_expect(com_idx < g_com_thunk_count.load(std::memory_order_acquire), 1)) {
+        if (__builtin_expect(!g_audit_enabled, 1)) {
+            BpFunc rfn = g_com_raw_fns[com_idx];
+            if (__builtin_expect(rfn != nullptr, 1)) {
+                rfn(ctx);
+                return;
+            }
+        }
         const auto& rec = g_com_thunks[com_idx];
         if (__builtin_expect(g_audit_enabled, 0)) {
             audit_log_once("COM", rec.name, mem_r32(ctx->esp));
@@ -371,12 +401,39 @@ void bp_jmp_indirect(X86Context* ctx, uint32_t target_va) {
 
 void bp_sort_u64_16(uint32_t first_va, uint32_t last_va) {
     if (last_va <= first_va) return;
+    size_t n = static_cast<size_t>(last_va - first_va) >> 4;
+    if (n <= 1) return;
     struct Item16 { uint64_t key; uint64_t payload; };
     auto* first = reinterpret_cast<Item16*>(g_mem + first_va);
-    auto* last  = reinterpret_cast<Item16*>(g_mem + last_va);
-    std::sort(first, last, [](const Item16& a, const Item16& b) {
-        return a.key < b.key;
-    });
+    if (n < 128) {
+        std::sort(first, first + n, [](const Item16& a, const Item16& b) {
+            return a.key < b.key;
+        });
+        return;
+    }
+    // O(N) LSD radix sort skipping invariant key bytes (zero allocs after warmup)
+    uint64_t ref_k = first[0].key;
+    uint64_t diff_mask = 0;
+    for (size_t i = 1; i < n; ++i) diff_mask |= (first[i].key ^ ref_k);
+    if (diff_mask == 0) return;
+
+    thread_local std::vector<Item16> scratch;
+    if (scratch.size() < n) scratch.resize(n);
+    Item16* src = first;
+    Item16* dst = scratch.data();
+    for (int pass = 0; pass < 8; ++pass) {
+        int shift = pass * 8;
+        if (((diff_mask >> shift) & 0xFFu) == 0u) continue;
+        uint32_t counts[256] = {};
+        for (size_t i = 0; i < n; ++i) counts[(src[i].key >> shift) & 0xFFu]++;
+        uint32_t sum = 0;
+        for (int b = 0; b < 256; ++b) { uint32_t c = counts[b]; counts[b] = sum; sum += c; }
+        for (size_t i = 0; i < n; ++i) dst[counts[(src[i].key >> shift) & 0xFFu]++] = src[i];
+        std::swap(src, dst);
+    }
+    if (src != first) {
+        std::memcpy(first, src, n * sizeof(Item16));
+    }
 }
 
 void bp_cpuid(X86Context* ctx) {
@@ -407,7 +464,12 @@ void bp_cpuid(X86Context* ctx) {
 }
 
 void bp_rdtsc(X86Context* ctx) {
+#if defined(__aarch64__)
+    uint64_t t;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
+#else
     uint64_t t = mach_absolute_time();
+#endif
     ctx->eax = static_cast<uint32_t>(t);
     ctx->edx = static_cast<uint32_t>(t >> 32);
 }

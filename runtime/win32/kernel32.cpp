@@ -28,26 +28,123 @@ constexpr uint32_t WAIT_TIMEOUT       = 0x00000102u;
 constexpr uint32_t WAIT_FAILED        = 0xFFFFFFFFu;
 constexpr uint32_t INFINITE_TIMEOUT   = 0xFFFFFFFFu;
 
-// Critical sections map: guest_cs_va -> host recursive_mutex
-std::mutex g_cs_map_mtx;
-std::unordered_map<uint32_t, std::unique_ptr<std::recursive_mutex>> g_cs_map;
+// Sharded critical sections map: guest_cs_va -> shared_ptr<recursive_mutex>
+// 64 shards eliminate global contention and shared_ptr prevents UAF vs DeleteCriticalSection.
+constexpr size_t kCsShards = 64;
+struct CsShard {
+    std::mutex mtx;
+    std::unordered_map<uint32_t, std::shared_ptr<std::recursive_mutex>> map;
+};
+CsShard g_cs_shards[kCsShards];
 
-std::recursive_mutex* get_or_create_cs(uint32_t va) {
-    std::lock_guard<std::mutex> lk(g_cs_map_mtx);
-    auto& ptr = g_cs_map[va];
-    if (!ptr) ptr = std::make_unique<std::recursive_mutex>();
-    return ptr.get();
+inline size_t cs_shard_idx(uint32_t va) { return (va >> 4) & (kCsShards - 1); }
+
+std::shared_ptr<std::recursive_mutex> get_or_create_cs(uint32_t va) {
+    auto& sh = g_cs_shards[cs_shard_idx(va)];
+    std::lock_guard<std::mutex> lk(sh.mtx);
+    auto& ptr = sh.map[va];
+    if (!ptr) ptr = std::make_shared<std::recursive_mutex>();
+    return ptr;
 }
 
-// TLS slots
-std::mutex g_tls_mtx;
+std::shared_ptr<std::recursive_mutex> find_cs(uint32_t va) {
+    auto& sh = g_cs_shards[cs_shard_idx(va)];
+    std::lock_guard<std::mutex> lk(sh.mtx);
+    auto it = sh.map.find(va);
+    return (it != sh.map.end()) ? it->second : nullptr;
+}
+
+// Lock-free per-thread TLS/FLS storage (zero contention, zero thread-exit leak!)
+constexpr uint32_t kMaxFastTlsSlots = 256;
+std::mutex g_tls_alloc_mtx;
 uint32_t g_next_tls_slot = 0;
-std::unordered_map<uint64_t, uint32_t> g_tls_values; // (tid << 32) | slot -> value
+std::vector<uint32_t> g_free_tls_slots;
+uint32_t g_tls_slot_gen[kMaxFastTlsSlots] = {};
+
+struct ThreadTlsStorage {
+    uint32_t vals[kMaxFastTlsSlots] = {};
+    uint32_t gens[kMaxFastTlsSlots] = {};
+    std::unordered_map<uint32_t, uint32_t> overflow;
+};
+thread_local ThreadTlsStorage g_tl_tls;
+
+uint32_t alloc_tls_slot() {
+    std::lock_guard<std::mutex> lk(g_tls_alloc_mtx);
+    if (!g_free_tls_slots.empty()) {
+        uint32_t slot = g_free_tls_slots.back();
+        g_free_tls_slots.pop_back();
+        if (slot < kMaxFastTlsSlots) g_tls_slot_gen[slot]++;
+        return slot;
+    }
+    return g_next_tls_slot++;
+}
+
+void free_tls_slot(uint32_t slot) {
+    std::lock_guard<std::mutex> lk(g_tls_alloc_mtx);
+    if (slot < g_next_tls_slot) {
+        if (slot < kMaxFastTlsSlots) g_tls_slot_gen[slot]++;
+        g_free_tls_slots.push_back(slot);
+    }
+}
+
+uint32_t tls_get(uint32_t slot) {
+    if (slot < kMaxFastTlsSlots) {
+        uint32_t cur_gen = g_tls_slot_gen[slot];
+        if (g_tl_tls.gens[slot] != cur_gen) return 0u;
+        return g_tl_tls.vals[slot];
+    }
+    auto it = g_tl_tls.overflow.find(slot);
+    return (it != g_tl_tls.overflow.end()) ? it->second : 0u;
+}
+
+void tls_set(uint32_t slot, uint32_t val) {
+    if (slot < kMaxFastTlsSlots) {
+        g_tl_tls.gens[slot] = g_tls_slot_gen[slot];
+        g_tl_tls.vals[slot] = val;
+        return;
+    }
+    g_tl_tls.overflow[slot] = val;
+}
 
 std::atomic<uint32_t> g_next_tid{2};
+std::once_flag g_cmdline_once, g_env_a_once, g_env_w_once;
 uint32_t g_cmdline_va = 0;
 uint32_t g_env_a_va = 0;
 uint32_t g_env_w_va = 0;
+
+void sleep_ms_64(uint32_t ms) {
+    if (ms == INFINITE_TIMEOUT) {
+        for (;;) ::pause();
+    }
+    struct timespec ts{};
+    ts.tv_sec = static_cast<time_t>(ms / 1000u);
+    ts.tv_nsec = static_cast<long>((ms % 1000u) * 1000000ULL);
+    while (::nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+}
+
+ssize_t read_all_eintr(int fd, void* buf, size_t len, bool use_off, off_t off) {
+    for (;;) {
+        ssize_t r = use_off ? ::pread(fd, buf, len, off) : ::read(fd, buf, len);
+        if (r < 0 && errno == EINTR) continue;
+        return r;
+    }
+}
+
+ssize_t write_all_eintr(int fd, const void* buf, size_t len, bool use_off, off_t off) {
+    size_t done = 0;
+    const uint8_t* p = static_cast<const uint8_t*>(buf);
+    while (done < len) {
+        ssize_t w = use_off ? ::pwrite(fd, p + done, len - done, off + static_cast<off_t>(done))
+                            : ::write(fd, p + done, len - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return (done > 0) ? static_cast<ssize_t>(done) : -1;
+        }
+        if (w == 0) break;
+        done += static_cast<size_t>(w);
+    }
+    return static_cast<ssize_t>(done);
+}
 
 mach_timebase_info_data_t g_tb_info = [] {
     mach_timebase_info_data_t info{};
@@ -78,7 +175,14 @@ void fill_systemtime(uint32_t va, const struct tm& tm_val, uint16_t ms) {
     mem_w16(va + 14, ms);
 }
 
-bool match_wildcard(const std::string& pat, const std::string& str) {
+bool match_wildcard(const std::string& pat_in, const std::string& str) {
+    // Win32 DOS wildcard compatibility: "*.*" matches all files including extensionless ones & dirs,
+    // and trailing ".*" matches optional extension.
+    std::string pat = pat_in;
+    if (pat == "*.*") return true;
+    if (pat.size() >= 2 && pat[pat.size() - 2] == '.' && pat.back() == '*' && str.find('.') == std::string::npos) {
+        pat.resize(pat.size() - 2);
+    }
     size_t pi = 0, si = 0, star_p = std::string::npos, star_s = 0;
     while (si < str.size()) {
         char pc = (pi < pat.size()) ? static_cast<char>(std::tolower(static_cast<unsigned char>(pat[pi]))) : 0;
@@ -93,6 +197,7 @@ bool match_wildcard(const std::string& pat, const std::string& str) {
 }
 
 void fill_find_data_a(uint32_t va, const std::string& dir, const std::string& name) {
+    if (!va) return;
     std::memset(g_mem + va, 0, 320);
     struct stat st{};
     std::string full = dir + "/" + name;
@@ -110,6 +215,7 @@ void fill_find_data_a(uint32_t va, const std::string& dir, const std::string& na
 }
 
 void fill_find_data_w(uint32_t va, const std::string& dir, const std::string& name) {
+    if (!va) return;
     std::memset(g_mem + va, 0, 592);
     struct stat st{};
     std::string full = dir + "/" + name;
@@ -206,11 +312,11 @@ uint32_t wait_objects(const std::vector<std::shared_ptr<WinHandle>>& objs, bool 
     auto& ht = HandleTable::instance();
     std::unique_lock<std::mutex> lk(ht.wait_mutex());
 
-    for (WinHandle* h : uniq) h->multi_waiters.fetch_add(1, std::memory_order_acq_rel);
+    for (WinHandle* h : uniq) h->multi_waiters.fetch_add(1, std::memory_order_seq_cst);
     struct MultiGuard {
         std::vector<WinHandle*>& v;
         ~MultiGuard() {
-            for (WinHandle* h : v) h->multi_waiters.fetch_sub(1, std::memory_order_acq_rel);
+            for (WinHandle* h : v) h->multi_waiters.fetch_sub(1, std::memory_order_seq_cst);
         }
     } mg{uniq};
 
@@ -274,13 +380,20 @@ std::unordered_map<uint32_t, uint64_t> g_guest_tid_to_mach;
 std::unordered_map<uint32_t, std::string> g_guest_tid_names;
 
 void* guest_thread_trampoline(void* raw) {
-    std::unique_ptr<ThreadStartInfo> info(static_cast<ThreadStartInfo*>(raw));
-    auto h = info->handle;
+    uint32_t start_va = 0, param = 0, stack_size = 0;
+    std::shared_ptr<WinHandle> h;
+    {
+        std::unique_ptr<ThreadStartInfo> info(static_cast<ThreadStartInfo*>(raw));
+        start_va = info->start_va;
+        param = info->param;
+        stack_size = info->stack_size;
+        h = std::move(info->handle);
+    } // Destroy ThreadStartInfo BEFORE call_va so ExitThread/pthread_exit never leaks it!
     g_tls_thread_handle = h;
     uint64_t my_mach_tid = 0;
     pthread_threadid_np(nullptr, &my_mach_tid);
 
-    auto apply_thread_label = [&](uint32_t start_va, uint32_t param) {
+    auto apply_thread_label = [&](uint32_t sva, uint32_t prm) {
         std::string lbl;
         {
             std::lock_guard<std::mutex> lk(g_tid_name_mtx);
@@ -289,10 +402,10 @@ void* guest_thread_trampoline(void* raw) {
             if (it != g_guest_tid_names.end() && !it->second.empty()) lbl = it->second;
         }
         if (lbl.empty()) {
-            uint32_t real_va = start_va;
-            if (start_va == 0x009AB484u && param >= 0x10000u && param < 0xF0000000u) {
-                uint32_t inner_va = mem_r32(param + 0x54u);
-                uint32_t inner_param = mem_r32(param + 0x58u);
+            uint32_t real_va = sva;
+            if (sva == 0x009AB484u && prm >= 0x10000u && prm < 0xF0000000u) {
+                uint32_t inner_va = mem_r32(prm + 0x54u);
+                uint32_t inner_param = mem_r32(prm + 0x58u);
                 if (inner_va) real_va = inner_va;
                 if ((inner_va == 0x008B87F0u || inner_va == 0x008B8A80u) &&
                     inner_param >= 0x10000u && inner_param < 0xF0000000u) {
@@ -307,7 +420,7 @@ void* guest_thread_trampoline(void* raw) {
         pthread_setname_np(lbl.c_str());
         if (my_mach_tid) register_thread_label_for_tid(my_mach_tid, lbl);
     };
-    apply_thread_label(info->start_va, info->param);
+    apply_thread_label(start_va, param);
 
     // Wait if created suspended
     {
@@ -315,22 +428,29 @@ void* guest_thread_trampoline(void* raw) {
         while (h->suspended) h->cv.wait(lk);
     }
     // Re-apply label in case RaiseException(0x406D1388) named this thread while suspended
-    apply_thread_label(info->start_va, info->param);
+    apply_thread_label(start_va, param);
 
     X86Context ctx{};
     ctx.fpu_cw = 0x037Fu;
     ctx.mxcsr = 0x1F80u;
     ctx.thread_id = h->tid;
     uint32_t teb_va = 0;
-    ctx.esp = GuestMemory::instance().alloc_thread_stack_and_teb(h->tid, teb_va, info->stack_size);
+    ctx.esp = GuestMemory::instance().alloc_thread_stack_and_teb(h->tid, teb_va, stack_size);
     ctx.fs_base = teb_va;
+    g_crash_ctx = &ctx;
 
     // stdcall thread proc: DWORD WINAPI ThreadProc(LPVOID lpParam)
-    push32(&ctx, info->param);
+    push32(&ctx, param);
     push32(&ctx, 0x00000000u); // Sentinel return VA
-    Dispatch::instance().call_va(&ctx, info->start_va);
+    Dispatch::instance().call_va(&ctx, start_va);
+    g_crash_ctx = nullptr;
     GuestMemory::instance().free_thread_stack_and_teb(teb_va);
 
+    {
+        std::lock_guard<std::mutex> lk(g_tid_name_mtx);
+        g_guest_tid_to_mach.erase(h->tid);
+        g_guest_tid_names.erase(h->tid);
+    }
     {
         std::lock_guard<std::mutex> lk(h->mtx);
         h->exit_code = ctx.eax;
@@ -353,6 +473,7 @@ uint32_t do_create_file(X86Context* ctx, const std::string& win_path, uint32_t a
     else if (w || disp == 1 || disp == 2 || disp == 5) flags = r ? O_RDWR : O_WRONLY;
     else flags = O_RDONLY;
 
+    bool existed_before = (disp == 2 || disp == 4) && (::access(host.c_str(), F_OK) == 0);
     switch (disp) {
         case 1: flags |= O_CREAT | O_EXCL; break;  // CREATE_NEW
         case 2: flags |= O_CREAT | O_TRUNC; break; // CREATE_ALWAYS
@@ -372,18 +493,25 @@ uint32_t do_create_file(X86Context* ctx, const std::string& win_path, uint32_t a
         if (trace_vfs && win_path.find("BurnoutParadise.exe") == std::string::npos) {
             std::fprintf(stderr, "[VFS MISS] CreateFile('%s' -> '%s') errno=%d\n", win_path.c_str(), host.c_str(), errno);
         }
-        set_last_error(ctx, (errno == ENOENT) ? 2u : 5u);
+        uint32_t err = 5u;
+        if (errno == ENOENT) err = 2u;
+        else if (errno == EEXIST) err = 80u; // ERROR_FILE_EXISTS
+        set_last_error(ctx, err);
         return INVALID_HANDLE_VAL;
     }
     auto h = std::make_shared<WinHandle>();
     h->kind = HandleKind::File;
     h->fd = fd;
     h->path = host;
-    set_last_error(ctx, 0);
+    set_last_error(ctx, existed_before ? 183u : 0u); // ERROR_ALREADY_EXISTS on CREATE_ALWAYS/OPEN_ALWAYS
     return HandleTable::instance().alloc(h);
 }
 
 }  // namespace
+
+uint32_t wait_win32_objects(const std::vector<std::shared_ptr<WinHandle>>& objs, bool wait_all, uint32_t timeout_ms, uint32_t cur_tid) {
+    return wait_objects(objs, wait_all, timeout_ms, cur_tid);
+}
 
 bool HandleTable::close(uint32_t h) {
     std::shared_ptr<WinHandle> obj;
@@ -394,17 +522,14 @@ bool HandleTable::close(uint32_t h) {
         obj = std::move(it->second);
         handles_.erase(it);
     }
-    if (obj.use_count() == 1 && obj->fd >= 0 && obj->fd > 2) {
-        ::close(obj->fd);
-        obj->fd = -1;
-    }
+    // ~WinHandle() closes fd safely once the last shared_ptr reference drops (zero fd leaks!)
     return true;
 }
 
 void register_kernel32() {
     auto& d = Dispatch::instance();
-    auto reg = [&](const char* name, ThunkHandler h) {
-        d.register_import("KERNEL32.dll", name, h);
+    auto reg = [&](const char* name, auto&& h) {
+        d.register_import("KERNEL32.dll", name, std::forward<decltype(h)>(h));
     };
 
     // ---- Memory ----
@@ -494,67 +619,118 @@ void register_kernel32() {
     reg("EncodePointer", [](X86Context* c) { ret_stdcall(c, 1, stack_arg(c, 0) ^ 0xA55AA55Au); });
     reg("DecodePointer", [](X86Context* c) { ret_stdcall(c, 1, stack_arg(c, 0) ^ 0xA55AA55Au); });
     reg("FlsAlloc", [](X86Context* c) {
-        std::lock_guard<std::mutex> lk(g_tls_mtx);
-        ret_stdcall(c, 1, g_next_tls_slot++);
+        ret_stdcall(c, 1, alloc_tls_slot());
     });
-    reg("FlsFree", [](X86Context* c) { ret_stdcall(c, 1, 1); });
+    reg("FlsFree", [](X86Context* c) {
+        free_tls_slot(stack_arg(c, 0));
+        ret_stdcall(c, 1, 1);
+    });
     reg("FlsGetValue", [](X86Context* c) {
-        uint32_t slot = stack_arg(c, 0);
         set_last_error(c, 0);
-        std::lock_guard<std::mutex> lk(g_tls_mtx);
-        uint64_t k = (static_cast<uint64_t>(c->thread_id) << 32) | slot;
-        auto it = g_tls_values.find(k);
-        ret_stdcall(c, 1, it != g_tls_values.end() ? it->second : 0u);
+        ret_stdcall(c, 1, tls_get(stack_arg(c, 0)));
     });
     reg("FlsSetValue", [](X86Context* c) {
-        uint32_t slot = stack_arg(c, 0), val = stack_arg(c, 1);
-        std::lock_guard<std::mutex> lk(g_tls_mtx);
-        g_tls_values[(static_cast<uint64_t>(c->thread_id) << 32) | slot] = val;
+        tls_set(stack_arg(c, 0), stack_arg(c, 1));
         ret_stdcall(c, 2, 1);
     });
     reg("DeleteCriticalSection", [](X86Context* c) {
         uint32_t va = stack_arg(c, 0);
-        std::lock_guard<std::mutex> lk(g_cs_map_mtx);
-        g_cs_map.erase(va);
+        auto& sh = g_cs_shards[cs_shard_idx(va)];
+        std::lock_guard<std::mutex> lk(sh.mtx);
+        sh.map.erase(va);
         ret_stdcall(c, 1, 0);
     });
     reg("EnterCriticalSection", [](X86Context* c) {
-        get_or_create_cs(stack_arg(c, 0))->lock();
+        auto cs = get_or_create_cs(stack_arg(c, 0));
+        cs->lock();
         ret_stdcall(c, 1, 0);
     });
     reg("TryEnterCriticalSection", [](X86Context* c) {
-        bool ok = get_or_create_cs(stack_arg(c, 0))->try_lock();
+        auto cs = get_or_create_cs(stack_arg(c, 0));
+        bool ok = cs->try_lock();
         ret_stdcall(c, 1, ok ? 1u : 0u);
     });
     reg("LeaveCriticalSection", [](X86Context* c) {
-        get_or_create_cs(stack_arg(c, 0))->unlock();
+        if (auto cs = find_cs(stack_arg(c, 0))) {
+            cs->unlock();
+        }
         ret_stdcall(c, 1, 0);
     });
 
-    // ---- Interlocked ----
+    // ---- Interlocked (alignment-safe for Apple Silicon ARM64 LSE) ----
     reg("InterlockedIncrement", [](X86Context* c) {
         uint32_t va = stack_arg(c, 0);
-        uint32_t r = __atomic_add_fetch((uint32_t*)(g_mem + va), 1u, __ATOMIC_SEQ_CST);
+        uint32_t r = 0;
+        if (va) {
+            if (__builtin_expect((va & 3u) == 0, 1)) {
+                r = __atomic_add_fetch((uint32_t*)(g_mem + va), 1u, __ATOMIC_SEQ_CST);
+            } else {
+                bp_spin_lock();
+                r = mem_r32(va) + 1u;
+                mem_w32(va, r);
+                bp_spin_unlock();
+            }
+        }
         ret_stdcall(c, 1, r);
     });
     reg("InterlockedDecrement", [](X86Context* c) {
         uint32_t va = stack_arg(c, 0);
-        uint32_t r = __atomic_sub_fetch((uint32_t*)(g_mem + va), 1u, __ATOMIC_SEQ_CST);
+        uint32_t r = 0;
+        if (va) {
+            if (__builtin_expect((va & 3u) == 0, 1)) {
+                r = __atomic_sub_fetch((uint32_t*)(g_mem + va), 1u, __ATOMIC_SEQ_CST);
+            } else {
+                bp_spin_lock();
+                r = mem_r32(va) - 1u;
+                mem_w32(va, r);
+                bp_spin_unlock();
+            }
+        }
         ret_stdcall(c, 1, r);
     });
     reg("InterlockedExchange", [](X86Context* c) {
         uint32_t va = stack_arg(c, 0), val = stack_arg(c, 1);
-        uint32_t old = __atomic_exchange_n((uint32_t*)(g_mem + va), val, __ATOMIC_SEQ_CST);
+        uint32_t old = 0;
+        if (va) {
+            if (__builtin_expect((va & 3u) == 0, 1)) {
+                old = __atomic_exchange_n((uint32_t*)(g_mem + va), val, __ATOMIC_SEQ_CST);
+            } else {
+                bp_spin_lock();
+                old = mem_r32(va);
+                mem_w32(va, val);
+                bp_spin_unlock();
+            }
+        }
         ret_stdcall(c, 2, old);
     });
     reg("InterlockedExchangeAdd", [](X86Context* c) {
         uint32_t va = stack_arg(c, 0), val = stack_arg(c, 1);
-        uint32_t old = __atomic_fetch_add((uint32_t*)(g_mem + va), val, __ATOMIC_SEQ_CST);
+        uint32_t old = 0;
+        if (va) {
+            if (__builtin_expect((va & 3u) == 0, 1)) {
+                old = __atomic_fetch_add((uint32_t*)(g_mem + va), val, __ATOMIC_SEQ_CST);
+            } else {
+                bp_spin_lock();
+                old = mem_r32(va);
+                mem_w32(va, old + val);
+                bp_spin_unlock();
+            }
+        }
         ret_stdcall(c, 2, old);
     });
     reg("InterlockedCompareExchange", [](X86Context* c) {
         uint32_t va = stack_arg(c, 0), exch = stack_arg(c, 1), comp = stack_arg(c, 2);
-        __atomic_compare_exchange_n((uint32_t*)(g_mem + va), &comp, exch, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        if (va) {
+            if (__builtin_expect((va & 3u) == 0, 1)) {
+                __atomic_compare_exchange_n((uint32_t*)(g_mem + va), &comp, exch, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            } else {
+                bp_spin_lock();
+                uint32_t cur = mem_r32(va);
+                if (cur == comp) mem_w32(va, exch);
+                comp = cur;
+                bp_spin_unlock();
+            }
+        }
         ret_stdcall(c, 3, comp);
     });
 
@@ -563,18 +739,17 @@ void register_kernel32() {
         bool manual = stack_arg(c, 1) != 0;
         bool init = stack_arg(c, 2) != 0;
         std::string nm = read_guest_cstr(stack_arg(c, 3));
-        if (auto ex = HandleTable::instance().find_named(HandleKind::Event, nm)) {
-            set_last_error(c, 183u); // ERROR_ALREADY_EXISTS
-            ret_stdcall(c, 4, HandleTable::instance().alloc(ex));
-            return;
-        }
-        auto h = std::make_shared<WinHandle>();
-        h->kind = HandleKind::Event;
-        h->manual_reset = manual;
-        h->signaled = init;
-        h->name = nm;
-        set_last_error(c, 0);
-        ret_stdcall(c, 4, HandleTable::instance().alloc(h));
+        bool existed = false;
+        uint32_t hid = HandleTable::instance().find_or_create_named(HandleKind::Event, nm, [&]() {
+            auto h = std::make_shared<WinHandle>();
+            h->kind = HandleKind::Event;
+            h->manual_reset = manual;
+            h->signaled = init;
+            h->name = nm;
+            return h;
+        }, existed);
+        set_last_error(c, existed ? 183u : 0u);
+        ret_stdcall(c, 4, hid);
     });
     reg("OpenEventA", [](X86Context* c) {
         std::string nm = read_guest_cstr(stack_arg(c, 2));
@@ -606,17 +781,16 @@ void register_kernel32() {
     reg("CreateMutexA", [](X86Context* c) {
         bool init_owner = stack_arg(c, 1) != 0;
         std::string nm = read_guest_cstr(stack_arg(c, 2));
-        if (auto ex = HandleTable::instance().find_named(HandleKind::Mutex, nm)) {
-            set_last_error(c, 183u);
-            ret_stdcall(c, 3, HandleTable::instance().alloc(ex));
-            return;
-        }
-        auto h = std::make_shared<WinHandle>();
-        h->kind = HandleKind::Mutex;
-        h->name = nm;
-        if (init_owner) { h->mutex_owner_tid = c->thread_id; h->mutex_recursion = 1; }
-        set_last_error(c, 0);
-        ret_stdcall(c, 3, HandleTable::instance().alloc(h));
+        bool existed = false;
+        uint32_t hid = HandleTable::instance().find_or_create_named(HandleKind::Mutex, nm, [&]() {
+            auto h = std::make_shared<WinHandle>();
+            h->kind = HandleKind::Mutex;
+            h->name = nm;
+            if (init_owner) { h->mutex_owner_tid = c->thread_id; h->mutex_recursion = 1; }
+            return h;
+        }, existed);
+        set_last_error(c, existed ? 183u : 0u);
+        ret_stdcall(c, 3, hid);
     });
     reg("OpenMutexA", [](X86Context* c) {
         std::string nm = read_guest_cstr(stack_arg(c, 2));
@@ -628,54 +802,80 @@ void register_kernel32() {
         auto h = HandleTable::instance().get(stack_arg(c, 0));
         if (h && h->kind == HandleKind::Mutex) {
             bool released = false;
+            bool ok = false;
             {
                 std::lock_guard<std::mutex> lk(h->mtx);
-                if (h->mutex_recursion > 0) --h->mutex_recursion;
-                if (h->mutex_recursion == 0) {
-                    h->mutex_owner_tid = 0;
-                    h->cv.notify_one();
-                    released = true;
+                if (h->mutex_owner_tid == c->thread_id && h->mutex_recursion > 0) {
+                    ok = true;
+                    --h->mutex_recursion;
+                    if (h->mutex_recursion == 0) {
+                        h->mutex_owner_tid = 0;
+                        h->cv.notify_one();
+                        released = true;
+                    }
                 }
             }
             if (released) notify_handle_multi_waiters(*h);
-            ret_stdcall(c, 1, 1);
+            if (!ok) set_last_error(c, 288u); // ERROR_NOT_OWNER
+            ret_stdcall(c, 1, ok ? 1u : 0u);
             return;
         }
+        set_last_error(c, 6u);
         ret_stdcall(c, 1, 0);
     });
     reg("CreateSemaphoreA", [](X86Context* c) {
         int32_t init = static_cast<int32_t>(stack_arg(c, 1));
         int32_t maxc = static_cast<int32_t>(stack_arg(c, 2));
         std::string nm = read_guest_cstr(stack_arg(c, 3));
-        auto h = std::make_shared<WinHandle>();
-        h->kind = HandleKind::Semaphore;
-        h->sem_count = init;
-        h->sem_max = maxc;
-        h->name = nm;
-        ret_stdcall(c, 4, HandleTable::instance().alloc(h));
+        bool existed = false;
+        uint32_t hid = HandleTable::instance().find_or_create_named(HandleKind::Semaphore, nm, [&]() {
+            auto h = std::make_shared<WinHandle>();
+            h->kind = HandleKind::Semaphore;
+            h->sem_count = init;
+            h->sem_max = maxc;
+            h->name = nm;
+            return h;
+        }, existed);
+        set_last_error(c, existed ? 183u : 0u);
+        ret_stdcall(c, 4, hid);
     });
     reg("ReleaseSemaphore", [](X86Context* c) {
         auto h = HandleTable::instance().get(stack_arg(c, 0));
         int32_t rel = static_cast<int32_t>(stack_arg(c, 1));
         uint32_t prev_va = stack_arg(c, 2);
-        if (h && h->kind == HandleKind::Semaphore) {
+        if (h && h->kind == HandleKind::Semaphore && rel > 0) {
+            bool ok = false;
             {
                 std::lock_guard<std::mutex> lk(h->mtx);
                 if (prev_va) mem_w32(prev_va, static_cast<uint32_t>(h->sem_count));
-                h->sem_count = std::min(h->sem_max, h->sem_count + rel);
-                if (rel == 1) h->cv.notify_one();
-                else h->cv.notify_all();
+                if (h->sem_count <= h->sem_max - rel) {
+                    h->sem_count += rel;
+                    if (rel == 1) h->cv.notify_one();
+                    else h->cv.notify_all();
+                    ok = true;
+                }
             }
-            notify_handle_multi_waiters(*h);
-            ret_stdcall(c, 3, 1);
+            if (ok) {
+                notify_handle_multi_waiters(*h);
+                ret_stdcall(c, 3, 1);
+                return;
+            }
+            set_last_error(c, 298u); // ERROR_TOO_MANY_POSTS
+            ret_stdcall(c, 3, 0);
             return;
         }
+        set_last_error(c, (rel <= 0) ? 87u : 6u);
         ret_stdcall(c, 3, 0);
     });
     reg("WaitForSingleObject", [](X86Context* c) {
-        auto h = HandleTable::instance().get(stack_arg(c, 0));
+        uint32_t hv = stack_arg(c, 0);
+        auto h = HandleTable::instance().get(hv);
         uint32_t ms = stack_arg(c, 1);
-        if (!h) { ret_stdcall(c, 2, WAIT_OBJECT_0); return; }
+        if (!h) {
+            set_last_error(c, 6u); // ERROR_INVALID_HANDLE
+            ret_stdcall(c, 2, WAIT_FAILED);
+            return;
+        }
         // Criterion's JobThread::Run() (0x0094B370 -> 0x0094B3A3) polls with a 1ms fallback timeout
         // even though JobManager::WakeAllActiveThreads() (0x0094AEA0) already signals SetEvent() on job submit.
         // Raising the idle safety-net timeout from 1ms -> 10ms eliminates ~6,000 idle wakeups/sec with 0us job latency!
@@ -688,11 +888,22 @@ void register_kernel32() {
         uint32_t cnt = stack_arg(c, 0), arr_va = stack_arg(c, 1);
         bool wait_all = stack_arg(c, 2) != 0;
         uint32_t ms = stack_arg(c, 3);
-        std::vector<std::shared_ptr<WinHandle>> objs;
-        for (uint32_t i = 0; i < cnt && i < 64; ++i) {
-            objs.push_back(HandleTable::instance().get(mem_r32(arr_va + i * 4u)));
+        if (cnt == 0 || cnt > 64 || !arr_va) {
+            set_last_error(c, 87u);
+            ret_stdcall(c, 4, WAIT_FAILED);
+            return;
         }
-        if (objs.empty()) { ret_stdcall(c, 4, WAIT_FAILED); return; }
+        std::vector<std::shared_ptr<WinHandle>> objs;
+        objs.reserve(cnt);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            auto obj = HandleTable::instance().get(mem_r32(arr_va + i * 4u));
+            if (!obj) {
+                set_last_error(c, 6u);
+                ret_stdcall(c, 4, WAIT_FAILED);
+                return;
+            }
+            objs.push_back(std::move(obj));
+        }
         ret_stdcall(c, 4, wait_objects(objs, wait_all, ms, c->thread_id));
     });
     reg("CreateThread", [](X86Context* c) {
@@ -705,16 +916,22 @@ void register_kernel32() {
         h->kind = HandleKind::Thread;
         h->tid = g_next_tid.fetch_add(1);
         h->suspended = (flags & 4u) != 0; // CREATE_SUSPENDED
-        if (tid_va) mem_w32(tid_va, h->tid);
 
         auto* info = new ThreadStartInfo{start_va, param, stack_sz, h};
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
-        pthread_create(&h->pth, &attr, guest_thread_trampoline, info);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        int rc = pthread_create(&h->pth, &attr, guest_thread_trampoline, info);
         pthread_attr_destroy(&attr);
-        pthread_detach(h->pth);
+        if (rc != 0) {
+            delete info;
+            set_last_error(c, 8u); // ERROR_NOT_ENOUGH_MEMORY
+            ret_stdcall(c, 6, 0);
+            return;
+        }
         h->has_pthread = true;
+        if (tid_va) mem_w32(tid_va, h->tid);
         ret_stdcall(c, 6, HandleTable::instance().alloc(h));
     });
     reg("ResumeThread", [](X86Context* c) {
@@ -732,8 +949,14 @@ void register_kernel32() {
     reg("ExitThread", [](X86Context* c) {
         uint32_t code = stack_arg(c, 0);
         uint32_t fs_base = c->fs_base;
+        g_crash_ctx = nullptr;
         if (g_tls_thread_handle) {
-            auto h = g_tls_thread_handle;
+            auto h = std::move(g_tls_thread_handle);
+            {
+                std::lock_guard<std::mutex> lk(g_tid_name_mtx);
+                g_guest_tid_to_mach.erase(h->tid);
+                g_guest_tid_names.erase(h->tid);
+            }
             {
                 std::lock_guard<std::mutex> lk(h->mtx);
                 h->exit_code = code;
@@ -741,7 +964,6 @@ void register_kernel32() {
                 h->cv.notify_all();
             }
             notify_handle_multi_waiters(*h);
-            g_tls_thread_handle.reset();
         }
         // MSVC CRT _endthreadex exits via ExitThread, bypassing guest_thread_trampoline cleanup;
         // release the 4 MiB guest stack and TEB slot so short-lived worker threads don't leak.
@@ -753,7 +975,16 @@ void register_kernel32() {
     reg("GetExitCodeThread", [](X86Context* c) {
         auto h = HandleTable::instance().get(stack_arg(c, 0));
         uint32_t out_va = stack_arg(c, 1);
-        if (h && out_va) { mem_w32(out_va, h->exit_code); ret_stdcall(c, 2, 1); return; }
+        if (h && out_va) {
+            uint32_t code = 0;
+            {
+                std::lock_guard<std::mutex> lk(h->mtx);
+                code = h->exit_code;
+            }
+            mem_w32(out_va, code);
+            ret_stdcall(c, 2, 1);
+            return;
+        }
         ret_stdcall(c, 2, 0);
     });
     reg("SetThreadPriority", [](X86Context* c) { ret_stdcall(c, 2, 1); });
@@ -768,29 +999,38 @@ void register_kernel32() {
     });
     reg("DuplicateHandle", [](X86Context* c) {
         uint32_t src = stack_arg(c, 1), out_va = stack_arg(c, 3);
-        uint32_t dup = HandleTable::instance().duplicate(src);
+        uint32_t dup = 0;
+        if (src == 0xFFFFFFFEu) {
+            // Convert GetCurrentThread() pseudo-handle into a real waitable thread handle
+            // (critical for EAThread worker join on online-cancel / shutdown!).
+            if (!g_tls_thread_handle) {
+                auto mh = std::make_shared<WinHandle>();
+                mh->kind = HandleKind::Thread;
+                mh->tid = c->thread_id;
+                g_tls_thread_handle = mh;
+            }
+            dup = HandleTable::instance().alloc(g_tls_thread_handle);
+        } else {
+            dup = HandleTable::instance().duplicate(src);
+        }
         if (out_va) mem_w32(out_va, dup ? dup : src);
-        ret_stdcall(c, 7, 1);
+        ret_stdcall(c, 7, (dup || src == 0xFFFFFFFFu) ? 1u : 0u);
     });
 
     // ---- TLS ----
     reg("TlsAlloc", [](X86Context* c) {
-        std::lock_guard<std::mutex> lk(g_tls_mtx);
-        ret_stdcall(c, 0, g_next_tls_slot++);
+        ret_stdcall(c, 0, alloc_tls_slot());
     });
-    reg("TlsFree", [](X86Context* c) { ret_stdcall(c, 1, 1); });
+    reg("TlsFree", [](X86Context* c) {
+        free_tls_slot(stack_arg(c, 0));
+        ret_stdcall(c, 1, 1);
+    });
     reg("TlsGetValue", [](X86Context* c) {
-        uint32_t slot = stack_arg(c, 0);
         set_last_error(c, 0);
-        std::lock_guard<std::mutex> lk(g_tls_mtx);
-        uint64_t k = (static_cast<uint64_t>(c->thread_id) << 32) | slot;
-        auto it = g_tls_values.find(k);
-        ret_stdcall(c, 1, it != g_tls_values.end() ? it->second : 0u);
+        ret_stdcall(c, 1, tls_get(stack_arg(c, 0)));
     });
     reg("TlsSetValue", [](X86Context* c) {
-        uint32_t slot = stack_arg(c, 0), val = stack_arg(c, 1);
-        std::lock_guard<std::mutex> lk(g_tls_mtx);
-        g_tls_values[(static_cast<uint64_t>(c->thread_id) << 32) | slot] = val;
+        tls_set(stack_arg(c, 0), stack_arg(c, 1));
         ret_stdcall(c, 2, 1);
     });
 
@@ -812,9 +1052,9 @@ void register_kernel32() {
         ssize_t got = 0;
         if (ovl) {
             off_t off = static_cast<off_t>(mem_r32(ovl + 8)) | (static_cast<off_t>(mem_r32(ovl + 12)) << 32);
-            got = ::pread(h->fd, g_mem + buf, nbytes, off);
+            got = read_all_eintr(h->fd, g_mem + buf, nbytes, true, off);
         } else {
-            got = ::read(h->fd, g_mem + buf, nbytes);
+            got = read_all_eintr(h->fd, g_mem + buf, nbytes, false, 0);
         }
         if (got < 0) { set_last_error(c, 5u); ret_stdcall(c, 5, 0); return; }
         if (read_va) mem_w32(read_va, static_cast<uint32_t>(got));
@@ -844,9 +1084,9 @@ void register_kernel32() {
         ssize_t w = 0;
         if (ovl) {
             off_t off = static_cast<off_t>(mem_r32(ovl + 8)) | (static_cast<off_t>(mem_r32(ovl + 12)) << 32);
-            w = ::pwrite(fd, g_mem + buf, nbytes, off);
+            w = write_all_eintr(fd, g_mem + buf, nbytes, true, off);
         } else {
-            w = ::write(fd, g_mem + buf, nbytes);
+            w = write_all_eintr(fd, g_mem + buf, nbytes, false, 0);
         }
         if (w < 0) { set_last_error(c, 5u); ret_stdcall(c, 5, 0); return; }
         if (wr_va) mem_w32(wr_va, static_cast<uint32_t>(w));
@@ -916,34 +1156,44 @@ void register_kernel32() {
         ret_stdcall(c, 1, S_ISDIR(st.st_mode) ? 0x10u : 0x80u);
     });
     reg("CreateDirectoryA", [](X86Context* c) {
+        std::string host = VFS::instance().resolve_path(read_guest_cstr(stack_arg(c, 0)), true);
         std::error_code ec;
-        bool ok = fs::create_directories(VFS::instance().resolve_path(read_guest_cstr(stack_arg(c, 0)), true), ec);
-        ret_stdcall(c, 2, (ok || !ec) ? 1u : 0u);
+        if (fs::is_directory(host, ec)) { set_last_error(c, 183u); ret_stdcall(c, 2, 0); return; }
+        bool ok = fs::create_directories(host, ec);
+        set_last_error(c, ok ? 0u : 5u);
+        ret_stdcall(c, 2, ok ? 1u : 0u);
     });
     reg("CreateDirectoryW", [](X86Context* c) {
+        std::string host = VFS::instance().resolve_path(read_guest_wstr_utf8(stack_arg(c, 0)), true);
         std::error_code ec;
-        bool ok = fs::create_directories(VFS::instance().resolve_path(read_guest_wstr_utf8(stack_arg(c, 0)), true), ec);
-        ret_stdcall(c, 2, (ok || !ec) ? 1u : 0u);
+        if (fs::is_directory(host, ec)) { set_last_error(c, 183u); ret_stdcall(c, 2, 0); return; }
+        bool ok = fs::create_directories(host, ec);
+        set_last_error(c, ok ? 0u : 5u);
+        ret_stdcall(c, 2, ok ? 1u : 0u);
     });
     reg("DeleteFileA", [](X86Context* c) {
         std::error_code ec;
         bool ok = fs::remove(VFS::instance().resolve_path(read_guest_cstr(stack_arg(c, 0)), false), ec);
+        set_last_error(c, ok ? 0u : 2u);
         ret_stdcall(c, 1, ok ? 1u : 0u);
     });
     reg("DeleteFileW", [](X86Context* c) {
         std::error_code ec;
         bool ok = fs::remove(VFS::instance().resolve_path(read_guest_wstr_utf8(stack_arg(c, 0)), false), ec);
+        set_last_error(c, ok ? 0u : 2u);
         ret_stdcall(c, 1, ok ? 1u : 0u);
     });
     reg("RemoveDirectoryW", [](X86Context* c) {
         std::error_code ec;
         bool ok = fs::remove(VFS::instance().resolve_path(read_guest_wstr_utf8(stack_arg(c, 0)), false), ec);
+        set_last_error(c, ok ? 0u : 2u);
         ret_stdcall(c, 1, ok ? 1u : 0u);
     });
     reg("MoveFileW", [](X86Context* c) {
         std::error_code ec;
         fs::rename(VFS::instance().resolve_path(read_guest_wstr_utf8(stack_arg(c, 0)), false),
                    VFS::instance().resolve_path(read_guest_wstr_utf8(stack_arg(c, 1)), true), ec);
+        set_last_error(c, ec ? 2u : 0u);
         ret_stdcall(c, 2, ec ? 0u : 1u);
     });
     auto do_find_first = [](X86Context* c, const std::string& pattern, uint32_t out_va, bool wide) -> uint32_t {
@@ -994,12 +1244,21 @@ void register_kernel32() {
     });
     reg("GetCurrentDirectoryA", [](X86Context* c) {
         uint32_t len = stack_arg(c, 0), buf = stack_arg(c, 1);
-        ret_stdcall(c, 2, write_guest_cstr(buf, len, "C:\\BurnoutParadise"));
+        static const std::string kDir = "C:\\BurnoutParadise";
+        if (!buf || len <= kDir.size()) {
+            ret_stdcall(c, 2, static_cast<uint32_t>(kDir.size() + 1));
+            return;
+        }
+        ret_stdcall(c, 2, write_guest_cstr(buf, len, kDir));
     });
     reg("GetFullPathNameA", [](X86Context* c) {
         std::string in = read_guest_cstr(stack_arg(c, 0));
         uint32_t len = stack_arg(c, 1), buf = stack_arg(c, 2), part = stack_arg(c, 3);
         std::string out = (in.size() >= 2 && in[1] == ':') ? in : ("C:\\BurnoutParadise\\" + in);
+        if (!buf || len <= out.size()) {
+            ret_stdcall(c, 4, static_cast<uint32_t>(out.size() + 1));
+            return;
+        }
         uint32_t n = write_guest_cstr(buf, len, out);
         if (part) {
             auto sl = out.find_last_of("\\/");
@@ -1042,7 +1301,8 @@ void register_kernel32() {
                     pos += static_cast<uint32_t>(s.size());
                     g_mem[buf + pos++] = 0;
                 }
-                g_mem[buf + pos] = 0;
+                if (pos == 0) { g_mem[buf] = 0; g_mem[buf + 1] = 0; }
+                else g_mem[buf + pos] = 0;
             }
             ret_stdcall(c, 6, pos);
             return;
@@ -1067,7 +1327,8 @@ void register_kernel32() {
                     pos += static_cast<uint32_t>(k.size());
                     g_mem[buf + pos++] = 0;
                 }
-                g_mem[buf + pos] = 0;
+                if (pos == 0) { g_mem[buf] = 0; g_mem[buf + 1] = 0; }
+                else g_mem[buf + pos] = 0;
             }
             ret_stdcall(c, 6, pos);
             return;
@@ -1263,7 +1524,7 @@ void register_kernel32() {
     };
     reg("Sleep", [adaptive_sleep_zero](X86Context* c) {
         uint32_t ms = stack_arg(c, 0);
-        if (ms > 0) usleep(ms * 1000u);
+        if (ms > 0) sleep_ms_64(ms);
         else adaptive_sleep_zero();
         ret_stdcall(c, 1, 0);
     });
@@ -1284,7 +1545,7 @@ void register_kernel32() {
         if (ms == 15u && (ret_va == 0x00848DE6u || ret_va == 0x0084900Eu)) {
             ms = 1u;
         }
-        if (ms > 0) usleep(ms * 1000u);
+        if (ms > 0) sleep_ms_64(ms);
         else adaptive_sleep_zero();
         ret_stdcall(c, 2, 0);
     });
@@ -1390,7 +1651,9 @@ void register_kernel32() {
         ret_stdcall(c, 3, write_guest_cstr(buf, cap, "C:\\BurnoutParadise\\BurnoutParadise.exe"));
     });
     reg("GetCommandLineA", [](X86Context* c) {
-        if (!g_cmdline_va) g_cmdline_va = GuestMemory::instance().alloc_cstr("\"C:\\BurnoutParadise\\BurnoutParadise.exe\"");
+        std::call_once(g_cmdline_once, []() {
+            g_cmdline_va = GuestMemory::instance().alloc_cstr("\"C:\\BurnoutParadise\\BurnoutParadise.exe\"");
+        });
         ret_stdcall(c, 0, g_cmdline_va);
     });
     reg("GetStartupInfoA", [](X86Context* c) {
@@ -1399,17 +1662,17 @@ void register_kernel32() {
         ret_stdcall(c, 1, 0);
     });
     reg("GetEnvironmentStrings", [](X86Context* c) {
-        if (!g_env_a_va) {
+        std::call_once(g_env_a_once, []() {
             g_env_a_va = GuestMemory::instance().heap_alloc(64, true);
             std::memcpy(g_mem + g_env_a_va, "OS=Windows_NT\0\0", 15);
-        }
+        });
         ret_stdcall(c, 0, g_env_a_va);
     });
     reg("GetEnvironmentStringsW", [](X86Context* c) {
-        if (!g_env_w_va) {
+        std::call_once(g_env_w_once, []() {
             g_env_w_va = GuestMemory::instance().heap_alloc(128, true);
             write_guest_wstr(g_env_w_va, 32, "OS=Windows_NT");
-        }
+        });
         ret_stdcall(c, 0, g_env_w_va);
     });
     reg("FreeEnvironmentStringsA", [](X86Context* c) { ret_stdcall(c, 1, 1); });
@@ -1549,34 +1812,75 @@ void register_kernel32() {
         ret_stdcall(c, 2, static_cast<uint32_t>(r));
     });
     reg("MultiByteToWideChar", [](X86Context* c) {
+        uint32_t cp = stack_arg(c, 0);
         uint32_t src = stack_arg(c, 2);
         int32_t slen = static_cast<int32_t>(stack_arg(c, 3));
         uint32_t dst = stack_arg(c, 4);
         int32_t dcap = static_cast<int32_t>(stack_arg(c, 5));
+        if (!src || slen == 0) { ret_stdcall(c, 6, 0); return; }
         std::string s = (slen < 0) ? read_guest_cstr(src) : std::string(reinterpret_cast<const char*>(g_mem + src), static_cast<size_t>(slen));
-        uint32_t needed = static_cast<uint32_t>(s.size() + (slen < 0 ? 1 : 0));
+        std::vector<uint16_t> out;
+        out.reserve(s.size() + 1);
+        if (cp == 65001u) { // CP_UTF8
+            size_t i = 0;
+            while (i < s.size()) {
+                uint8_t b = static_cast<uint8_t>(s[i]);
+                uint32_t u = b;
+                if ((b & 0x80u) == 0) { ++i; }
+                else if ((b & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+                    u = ((b & 0x1Fu) << 6) | (static_cast<uint8_t>(s[i + 1]) & 0x3Fu); i += 2;
+                } else if ((b & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+                    u = ((b & 0x0Fu) << 12) | ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 6) | (static_cast<uint8_t>(s[i + 2]) & 0x3Fu); i += 3;
+                } else if ((b & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+                    u = ((b & 0x07u) << 18) | ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 12) | ((static_cast<uint8_t>(s[i + 2]) & 0x3Fu) << 6) | (static_cast<uint8_t>(s[i + 3]) & 0x3Fu); i += 4;
+                } else { u = '?'; ++i; }
+                if (u <= 0xFFFFu) out.push_back(static_cast<uint16_t>(u));
+                else { u -= 0x10000u; out.push_back(static_cast<uint16_t>(0xD800u | (u >> 10))); out.push_back(static_cast<uint16_t>(0xDC00u | (u & 0x3FFu))); }
+            }
+        } else {
+            for (unsigned char ch : s) out.push_back(ch);
+        }
+        if (slen < 0) out.push_back(0);
+        uint32_t needed = static_cast<uint32_t>(out.size());
         if (dcap == 0 || dst == 0) { ret_stdcall(c, 6, needed); return; }
-        uint32_t i = 0;
-        for (; i < s.size() && static_cast<int32_t>(i) < dcap; ++i) mem_w16(dst + i * 2u, static_cast<uint8_t>(s[i]));
-        if (slen < 0 && static_cast<int32_t>(i) < dcap) { mem_w16(dst + i * 2u, 0); ++i; }
-        ret_stdcall(c, 6, i);
+        if (static_cast<uint32_t>(dcap) < needed) {
+            set_last_error(c, 122u); // ERROR_INSUFFICIENT_BUFFER
+            ret_stdcall(c, 6, 0);
+            return;
+        }
+        for (uint32_t i = 0; i < needed; ++i) mem_w16(dst + i * 2u, out[i]);
+        ret_stdcall(c, 6, needed);
     });
     reg("WideCharToMultiByte", [](X86Context* c) {
+        uint32_t cp = stack_arg(c, 0);
         uint32_t src = stack_arg(c, 2);
         int32_t slen = static_cast<int32_t>(stack_arg(c, 3));
         uint32_t dst = stack_arg(c, 4);
         int32_t dcap = static_cast<int32_t>(stack_arg(c, 5));
+        if (!src || slen == 0) { ret_stdcall(c, 8, 0); return; }
         std::string s;
-        if (slen < 0) s = read_guest_wstr_utf8(src);
-        else {
-            for (int32_t i = 0; i < slen; ++i) s.push_back(static_cast<char>(mem_r16(src + static_cast<uint32_t>(i * 2)) & 0xFFu));
+        size_t wlen = 0;
+        if (slen < 0) { while (mem_r16(src + wlen * 2u) != 0 && wlen < 65536) ++wlen; }
+        else wlen = static_cast<size_t>(slen);
+        if (cp == 65001u) {
+            s = read_guest_wstr_utf8(src, wlen);
+        } else {
+            s.reserve(wlen);
+            for (size_t i = 0; i < wlen; ++i) {
+                uint16_t w = mem_r16(src + static_cast<uint32_t>(i * 2u));
+                s.push_back((w < 256u) ? static_cast<char>(w) : '?');
+            }
         }
         uint32_t needed = static_cast<uint32_t>(s.size() + (slen < 0 ? 1 : 0));
         if (dcap == 0 || dst == 0) { ret_stdcall(c, 8, needed); return; }
-        uint32_t n = std::min<uint32_t>(static_cast<uint32_t>(s.size()), static_cast<uint32_t>(dcap));
-        if (n > 0) std::memcpy(g_mem + dst, s.data(), n);
-        if (slen < 0 && n < static_cast<uint32_t>(dcap)) { g_mem[dst + n] = 0; ++n; }
-        ret_stdcall(c, 8, n);
+        if (static_cast<uint32_t>(dcap) < needed) {
+            set_last_error(c, 122u); // ERROR_INSUFFICIENT_BUFFER
+            ret_stdcall(c, 8, 0);
+            return;
+        }
+        if (!s.empty()) std::memcpy(g_mem + dst, s.data(), s.size());
+        if (slen < 0) g_mem[dst + s.size()] = 0;
+        ret_stdcall(c, 8, needed);
     });
     reg("GetACP", [](X86Context* c) { ret_stdcall(c, 0, 1252u); });
     reg("GetOEMCP", [](X86Context* c) { ret_stdcall(c, 0, 437u); });
@@ -1601,14 +1905,19 @@ void register_kernel32() {
         ret_stdcall(c, 4, write_guest_cstr(buf, cap, val) + 1);
     });
     reg("GetLocaleInfoW", [](X86Context* c) {
-        uint32_t buf = stack_arg(c, 2), cap = stack_arg(c, 3);
-        if (cap == 0) { ret_stdcall(c, 4, 5); return; }
-        ret_stdcall(c, 4, write_guest_wstr(buf, cap, "1252") + 1);
+        uint32_t lctype = stack_arg(c, 1) & 0xFFFFu, buf = stack_arg(c, 2), cap = stack_arg(c, 3);
+        const char* val = "1252";
+        if (lctype == 0x1001u || lctype == 0x0001u) val = "ENU";
+        else if (lctype == 0x000Eu) val = ".";
+        else if (lctype == 0x000Fu) val = ",";
+        if (cap == 0 || !buf) { ret_stdcall(c, 4, static_cast<uint32_t>(std::strlen(val) + 1)); return; }
+        ret_stdcall(c, 4, write_guest_wstr(buf, cap, val) + 1);
     });
     reg("GetStringTypeA", [](X86Context* c) {
         uint32_t src = stack_arg(c, 2);
         int32_t cnt = static_cast<int32_t>(stack_arg(c, 3));
         uint32_t dst = stack_arg(c, 4);
+        if (!src || !dst) { ret_stdcall(c, 5, 0); return; }
         if (cnt < 0) cnt = static_cast<int32_t>(read_guest_cstr(src).size() + 1);
         for (int32_t i = 0; i < cnt; ++i) {
             unsigned char ch = g_mem[src + i];
@@ -1629,6 +1938,7 @@ void register_kernel32() {
         uint32_t src = stack_arg(c, 1);
         int32_t cnt = static_cast<int32_t>(stack_arg(c, 2));
         uint32_t dst = stack_arg(c, 3);
+        if (!src || !dst) { ret_stdcall(c, 4, 0); return; }
         if (cnt < 0) { cnt = 0; while (mem_r16(src + cnt * 2u)) ++cnt; ++cnt; }
         for (int32_t i = 0; i < cnt; ++i) {
             uint16_t w = mem_r16(src + static_cast<uint32_t>(i * 2));
@@ -1679,8 +1989,10 @@ void register_kernel32() {
         ret_stdcall(c, 6, std::min<uint32_t>(static_cast<uint32_t>(slen), dlen));
     });
     reg("CompareStringA", [](X86Context* c) {
-        uint32_t flags = stack_arg(c, 1);
-        std::string a = read_guest_cstr(stack_arg(c, 2)), b = read_guest_cstr(stack_arg(c, 4));
+        uint32_t flags = stack_arg(c, 1), s1 = stack_arg(c, 2), s2 = stack_arg(c, 4);
+        int32_t c1 = static_cast<int32_t>(stack_arg(c, 3)), c2 = static_cast<int32_t>(stack_arg(c, 5));
+        std::string a = (!s1) ? "" : ((c1 < 0) ? read_guest_cstr(s1) : std::string(reinterpret_cast<const char*>(g_mem + s1), static_cast<size_t>(c1)));
+        std::string b = (!s2) ? "" : ((c2 < 0) ? read_guest_cstr(s2) : std::string(reinterpret_cast<const char*>(g_mem + s2), static_cast<size_t>(c2)));
         if (flags & 1u) {
             for (char& ch : a) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             for (char& ch : b) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -1689,7 +2001,14 @@ void register_kernel32() {
         ret_stdcall(c, 6, cmp < 0 ? 1u : (cmp == 0 ? 2u : 3u));
     });
     reg("CompareStringW", [](X86Context* c) {
-        std::string a = read_guest_wstr_utf8(stack_arg(c, 2)), b = read_guest_wstr_utf8(stack_arg(c, 4));
+        uint32_t flags = stack_arg(c, 1), s1 = stack_arg(c, 2), s2 = stack_arg(c, 4);
+        int32_t c1 = static_cast<int32_t>(stack_arg(c, 3)), c2 = static_cast<int32_t>(stack_arg(c, 5));
+        std::string a = (!s1) ? "" : ((c1 < 0) ? read_guest_wstr_utf8(s1) : read_guest_wstr_utf8(s1, static_cast<size_t>(c1)));
+        std::string b = (!s2) ? "" : ((c2 < 0) ? read_guest_wstr_utf8(s2) : read_guest_wstr_utf8(s2, static_cast<size_t>(c2)));
+        if (flags & 1u) {
+            for (char& ch : a) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            for (char& ch : b) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
         int cmp = a.compare(b);
         ret_stdcall(c, 6, cmp < 0 ? 1u : (cmp == 0 ? 2u : 3u));
     });

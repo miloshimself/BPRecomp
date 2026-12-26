@@ -521,11 +521,11 @@ bool Lifter::lift_simd(const cs_insn& insn, std::ostringstream& out) {
             if (is_mm(op0())) {
                 int d = mm_index(op0().reg);
                 out << "    { MmxReg _a = ctx->mm[" << d << "], _b = " << read_mm_op(x86, op1())
-                    << "; for (int _i=0;_i<2;++_i) ctx->mm[" << d << "].i32[_i] = (int32_t)_a.i16[_i*2]*_b.i16[_i*2] + (int32_t)_a.i16[_i*2+1]*_b.i16[_i*2+1]; }\n";
+                    << "; for (int _i=0;_i<2;++_i) ctx->mm[" << d << "].u32[_i] = (uint32_t)((int32_t)_a.i16[_i*2]*_b.i16[_i*2]) + (uint32_t)((int32_t)_a.i16[_i*2+1]*_b.i16[_i*2+1]); }\n";
             } else {
                 int d = xmm_index(op0().reg);
                 out << "    { XmmReg _a = ctx->xmm[" << d << "], _b = " << read_xmm_op(x86, op1(), 16)
-                    << "; for (int _i=0;_i<4;++_i) ctx->xmm[" << d << "].i32[_i] = (int32_t)_a.i16[_i*2]*_b.i16[_i*2] + (int32_t)_a.i16[_i*2+1]*_b.i16[_i*2+1]; }\n";
+                    << "; for (int _i=0;_i<4;++_i) ctx->xmm[" << d << "].u32[_i] = (uint32_t)((int32_t)_a.i16[_i*2]*_b.i16[_i*2]) + (uint32_t)((int32_t)_a.i16[_i*2+1]*_b.i16[_i*2+1]); }\n";
             }
             return true;
         }

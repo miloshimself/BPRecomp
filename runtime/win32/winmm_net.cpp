@@ -182,10 +182,40 @@ int try_complete_recv(PendingWsaOp& op, bool force_nonblock) {
     return -1;
 }
 
+// Cache non-zero SO_ERROR consumed by select() so guest getsockopt(SO_ERROR) still observes it
+std::mutex g_so_err_mtx;
+std::unordered_map<int, int> g_cached_so_error;
+
+struct ThreadHostentBuf {
+    uint32_t va = 0;
+    uint32_t ensure() {
+        if (!va) va = GuestMemory::instance().heap_alloc(128u, true);
+        return va;
+    }
+    ~ThreadHostentBuf() {
+        if (va) {
+            GuestMemory::instance().heap_free(va);
+            va = 0;
+        }
+    }
+};
+thread_local ThreadHostentBuf g_tl_hostent;
+
+int translate_wsa_msg_flags(uint32_t wsa_flags) {
+    int f = 0;
+    if (wsa_flags & 0x1u) f |= MSG_OOB;
+    if (wsa_flags & 0x2u) f |= MSG_PEEK;
+    return f;
+}
+
 uint32_t do_wsa_recv(int fd, uint32_t bufs_va, uint32_t buf_cnt,
                      uint32_t bytes_out_va, uint32_t flags_va,
                      uint32_t from_va, uint32_t flen_va,
                      uint32_t ov_va, bool is_from) {
+    if (fd <= 2) {
+        g_wsa_last_error = 10038; // WSAENOTSOCK
+        return 0xFFFFFFFFu;
+    }
     PendingWsaOp op{};
     op.fd = fd;
     op.buf_cnt = bufs_va ? std::min(buf_cnt, 16u) : 0u;
@@ -206,7 +236,7 @@ uint32_t do_wsa_recv(int fd, uint32_t bufs_va, uint32_t buf_cnt,
         if (ov_va) {
             {
                 std::lock_guard<std::mutex> lk(g_ov_mtx);
-                g_ov_ops[ov_va] = op;
+                g_ov_ops.erase(ov_va);
             }
             set_wsa_event_state(op.event_handle, true);
         }
@@ -232,8 +262,8 @@ void register_winmm_net() {
     ::signal(SIGPIPE, SIG_IGN);
 
     auto& d = Dispatch::instance();
-    auto mm = [&](const char* n, ThunkHandler h) { d.register_import("WINMM.dll", n, h); };
-    auto ws = [&](const char* n, ThunkHandler h) { d.register_import("WS2_32.dll", n, h); };
+    auto mm = [&](const char* n, auto&& h) { d.register_import("WINMM.dll", n, std::forward<decltype(h)>(h)); };
+    auto ws = [&](const char* n, auto&& h) { d.register_import("WS2_32.dll", n, std::forward<decltype(h)>(h)); };
 
     // ---- WINMM Time & Wave ----
     mm("timeGetTime", [](X86Context* c) { ret_stdcall(c, 0, mm_time_ms()); });
@@ -316,17 +346,33 @@ void register_winmm_net() {
     });
     ws("Ordinal_3", [](X86Context* c) { // closesocket
         int fd = static_cast<int>(stack_arg(c, 0));
+        if (fd <= 2) {
+            g_wsa_last_error = 10038; // WSAENOTSOCK
+            ret_stdcall(c, 1, 0xFFFFFFFFu);
+            return;
+        }
         std::vector<uint32_t> wake_events;
         {
             std::lock_guard<std::mutex> lk(g_ov_mtx);
-            for (auto& [_, op] : g_ov_ops) {
-                if (op.fd == fd && !op.completed) {
-                    op.completed = true;
-                    op.bytes = 0;
-                    op.wsa_err = 10004; // WSAEINTR
-                    if (op.event_handle) wake_events.push_back(op.event_handle);
+            for (auto it = g_ov_ops.begin(); it != g_ov_ops.end(); ) {
+                if (it->second.fd == fd) {
+                    if (!it->second.completed) {
+                        it->second.completed = true;
+                        it->second.bytes = 0;
+                        it->second.wsa_err = 10004; // WSAEINTR
+                        if (it->second.event_handle) wake_events.push_back(it->second.event_handle);
+                        ++it;
+                    } else {
+                        it = g_ov_ops.erase(it);
+                    }
+                } else {
+                    ++it;
                 }
             }
+        }
+        {
+            std::lock_guard<std::mutex> slk(g_so_err_mtx);
+            g_cached_so_error.erase(fd);
         }
         for (uint32_t ev : wake_events) set_wsa_event_state(ev, true);
         ::close(fd);
@@ -384,11 +430,16 @@ void register_winmm_net() {
 
     ws("Ordinal_52", [is_defunct_ea_host, net_log_enabled, net_ms](X86Context* c) { // gethostbyname (thread-safe via getaddrinfo)
         std::string host = read_guest_cstr(stack_arg(c, 0));
+        if (host.empty()) {
+            char hn[256]{};
+            if (::gethostname(hn, sizeof(hn) - 1) == 0 && hn[0] != '\0') host = hn;
+            else host = "localhost";
+        }
         if (net_log_enabled()) {
             std::fprintf(stderr, "[NET +%llums] gethostbyname('%s') defunct=%d\n",
                          static_cast<unsigned long long>(net_ms()), host.c_str(), is_defunct_ea_host(host) ? 1 : 0);
         }
-        if (host.empty() || is_defunct_ea_host(host)) {
+        if (is_defunct_ea_host(host)) {
             g_wsa_last_error = 11001; // WSAHOST_NOT_FOUND
             ret_stdcall(c, 1, 0);
             return;
@@ -405,7 +456,7 @@ void register_winmm_net() {
         } else {
             // Fallback to 127.0.0.1 if resolving our own local hostname fails
             char hn[256]{};
-            if (::gethostname(hn, sizeof(hn) - 1) == 0 && host == hn) {
+            if ((::gethostname(hn, sizeof(hn) - 1) == 0 && host == hn) || host == "localhost") {
                 ipv4_net = htonl(INADDR_LOOPBACK);
                 resolved = true;
             }
@@ -415,9 +466,9 @@ void register_winmm_net() {
             ret_stdcall(c, 1, 0);
             return;
         }
-        // Per-thread guest hostent scratch (matches Win32 TLS semantics)
-        thread_local uint32_t tl_he_va = 0;
-        if (!tl_he_va) tl_he_va = GuestMemory::instance().alloc_com_mem(128u, 16u);
+        // Per-thread guest hostent scratch freed automatically on thread exit
+        uint32_t tl_he_va = g_tl_hostent.ensure();
+        if (!tl_he_va) { g_wsa_last_error = 10055; ret_stdcall(c, 1, 0); return; }
         std::memset(g_mem + tl_he_va, 0, 128u);
         uint32_t name_va  = tl_he_va + 64u;
         uint32_t addr_va  = tl_he_va + 48u;
@@ -452,6 +503,7 @@ void register_winmm_net() {
         if (rc != 0 || !res || !res->ai_addr) { ret_stdcall(c, 4, 11001); return; }
         // Allocate 32-byte Win32 addrinfo + 16-byte sockaddr_in
         uint32_t ai_va = GuestMemory::instance().heap_alloc(64u, true);
+        if (!ai_va) { ::freeaddrinfo(res); ret_stdcall(c, 4, 8); return; }
         uint32_t sa_va = ai_va + 32u;
         const auto* sin = reinterpret_cast<const struct sockaddr_in*>(res->ai_addr);
         mem_w16(sa_va + 0, AF_INET);
@@ -581,63 +633,88 @@ void register_winmm_net() {
         } else if (lvl == 0u && opt == 4u) {
             posix_lvl = IPPROTO_IP;  posix_opt = IP_TTL;
         }
-        if (posix_lvl >= 0 && posix_opt >= 0 && val_va) {
-            int v = 0;
+        if (posix_lvl < 0 || posix_opt < 0 || !val_va) {
+            g_wsa_last_error = 10042; // WSAENOPROTOOPT
+            ret_stdcall(c, 5, 0xFFFFFFFFu);
+            return;
+        }
+        int v = 0;
+        bool from_cache = false;
+        if (is_so_error) {
+            std::lock_guard<std::mutex> slk(g_so_err_mtx);
+            auto it = g_cached_so_error.find(fd);
+            if (it != g_cached_so_error.end()) {
+                v = it->second;
+                g_cached_so_error.erase(it);
+                from_cache = true;
+            }
+        }
+        if (!from_cache) {
             socklen_t sl = sizeof(v);
             if (::getsockopt(fd, posix_lvl, posix_opt, &v, &sl) < 0) {
                 g_wsa_last_error = map_errno_to_wsa(errno);
                 ret_stdcall(c, 5, 0xFFFFFFFFu);
                 return;
             }
-            if (is_so_error) v = v ? map_errno_to_wsa(v) : 0;
-            uint32_t cap = len_va ? mem_r32(len_va) : 4u;
-            if (cap >= 4u) mem_w32(val_va, static_cast<uint32_t>(v));
-            else if (cap >= 1u) g_mem[val_va] = static_cast<uint8_t>(v);
-            if (len_va) mem_w32(len_va, std::min(cap, 4u));
         }
+        if (is_so_error) v = v ? map_errno_to_wsa(v) : 0;
+        uint32_t cap = len_va ? mem_r32(len_va) : 4u;
+        if (cap >= 4u) mem_w32(val_va, static_cast<uint32_t>(v));
+        else if (cap >= 1u) g_mem[val_va] = static_cast<uint8_t>(v);
+        if (len_va) mem_w32(len_va, std::min(cap, 4u));
         ret_stdcall(c, 5, 0);
     });
     ws("Ordinal_21", [](X86Context* c) { // setsockopt
         int fd = static_cast<int>(stack_arg(c, 0));
         uint32_t lvl = stack_arg(c, 1), opt = stack_arg(c, 2), val_va = stack_arg(c, 3), vlen = stack_arg(c, 4);
-        if (val_va && vlen >= 4) {
-            int v = static_cast<int>(mem_r32(val_va));
+        int rc = 0;
+        if (val_va && vlen >= 1) {
+            int v = (vlen >= 4) ? static_cast<int>(mem_r32(val_va)) : static_cast<int>(g_mem[val_va]);
             if (lvl == 0xFFFFu) {
                 switch (opt) {
-                    case 0x0004u: ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &v, sizeof(v)); break;
-                    case 0x0008u: ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &v, sizeof(v)); break;
-                    case 0x0020u: ::setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &v, sizeof(v)); break;
-                    case 0x0080u: { // SO_LINGER (Win32 uses two u_shorts)
+                    case 0x0004u: rc = ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &v, sizeof(v)); break;
+                    case 0x0008u: rc = ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &v, sizeof(v)); break;
+                    case 0x0020u: rc = ::setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &v, sizeof(v)); break;
+                    case 0x0080u: if (vlen >= 4) { // SO_LINGER (Win32 uses two u_shorts)
                         struct linger lg{};
                         lg.l_onoff = mem_r16(val_va);
                         lg.l_linger = mem_r16(val_va + 2);
-                        ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+                        rc = ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+                    } break;
+                    case 0x1001u: rc = ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &v, sizeof(v)); break;
+                    case 0x1002u: rc = ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &v, sizeof(v)); break;
+                    case 0x1005u: case 0x1006u: { // SO_SNDTIMEO / SO_RCVTIMEO (Win32 DWORD ms -> timeval)
+                        struct timeval tv{};
+                        tv.tv_sec = v / 1000;
+                        tv.tv_usec = (v % 1000) * 1000;
+                        rc = ::setsockopt(fd, SOL_SOCKET, (opt == 0x1005u) ? SO_SNDTIMEO : SO_RCVTIMEO, &tv, sizeof(tv));
                         break;
                     }
-                    case 0x1001u: ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &v, sizeof(v)); break;
-                    case 0x1002u: ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &v, sizeof(v)); break;
                     default: break;
                 }
             } else if (lvl == 6u && opt == 1u) {
-                ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &v, sizeof(v));
+                rc = ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &v, sizeof(v));
             } else if (lvl == 0u && opt == 4u) {
-                ::setsockopt(fd, IPPROTO_IP, IP_TTL, &v, sizeof(v));
+                rc = ::setsockopt(fd, IPPROTO_IP, IP_TTL, &v, sizeof(v));
             }
         }
+        if (rc < 0) { g_wsa_last_error = map_errno_to_wsa(errno); ret_stdcall(c, 5, 0xFFFFFFFFu); return; }
         ret_stdcall(c, 5, 0);
     });
     ws("Ordinal_16", [](X86Context* c) { // recv
         int fd = static_cast<int>(stack_arg(c, 0));
-        uint32_t buf = stack_arg(c, 1), len = stack_arg(c, 2);
-        ssize_t r = ::recv(fd, g_mem + buf, len, 0);
+        uint32_t buf = stack_arg(c, 1), len = stack_arg(c, 2), flags = stack_arg(c, 3);
+        ssize_t r = ::recv(fd, g_mem + buf, len, translate_wsa_msg_flags(flags));
         if (r < 0) { g_wsa_last_error = map_errno_to_wsa(errno); ret_stdcall(c, 4, 0xFFFFFFFFu); return; }
         ret_stdcall(c, 4, static_cast<uint32_t>(r));
     });
     ws("Ordinal_17", [](X86Context* c) { // recvfrom
         int fd = static_cast<int>(stack_arg(c, 0));
-        uint32_t buf = stack_arg(c, 1), len = stack_arg(c, 2), from_va = stack_arg(c, 4), flen_va = stack_arg(c, 5);
+        uint32_t buf = stack_arg(c, 1), len = stack_arg(c, 2), flags = stack_arg(c, 3);
+        uint32_t from_va = stack_arg(c, 4), flen_va = stack_arg(c, 5);
         struct sockaddr_in sin{}; socklen_t sl = sizeof(sin);
-        ssize_t r = ::recvfrom(fd, g_mem + buf, len, 0, from_va ? reinterpret_cast<struct sockaddr*>(&sin) : nullptr, from_va ? &sl : nullptr);
+        ssize_t r = ::recvfrom(fd, g_mem + buf, len, translate_wsa_msg_flags(flags),
+                               from_va ? reinterpret_cast<struct sockaddr*>(&sin) : nullptr, from_va ? &sl : nullptr);
         if (r < 0) { g_wsa_last_error = map_errno_to_wsa(errno); ret_stdcall(c, 6, 0xFFFFFFFFu); return; }
         if (from_va) {
             std::memset(g_mem + from_va, 0, 16);
@@ -650,14 +727,14 @@ void register_winmm_net() {
     });
     ws("Ordinal_19", [](X86Context* c) { // send
         int fd = static_cast<int>(stack_arg(c, 0));
-        uint32_t buf = stack_arg(c, 1), len = stack_arg(c, 2);
-        ssize_t r = ::send(fd, g_mem + buf, len, 0);
+        uint32_t buf = stack_arg(c, 1), len = stack_arg(c, 2), flags = stack_arg(c, 3);
+        ssize_t r = ::send(fd, g_mem + buf, len, (flags & 0x1u) ? MSG_OOB : 0);
         if (r < 0) { g_wsa_last_error = map_errno_to_wsa(errno); ret_stdcall(c, 4, 0xFFFFFFFFu); return; }
         ret_stdcall(c, 4, static_cast<uint32_t>(r));
     });
     ws("Ordinal_20", [](X86Context* c) { // sendto
         int fd = static_cast<int>(stack_arg(c, 0));
-        uint32_t buf = stack_arg(c, 1), len = stack_arg(c, 2), to_va = stack_arg(c, 4);
+        uint32_t buf = stack_arg(c, 1), len = stack_arg(c, 2), flags = stack_arg(c, 3), to_va = stack_arg(c, 4);
         struct sockaddr_in sin{};
         sin.sin_len = sizeof(sin);
         sin.sin_family = AF_INET;
@@ -665,54 +742,84 @@ void register_winmm_net() {
             std::memcpy(&sin.sin_port, g_mem + to_va + 2, 2);
             std::memcpy(&sin.sin_addr, g_mem + to_va + 4, 4);
         }
-        ssize_t r = ::sendto(fd, g_mem + buf, len, 0, to_va ? reinterpret_cast<struct sockaddr*>(&sin) : nullptr, to_va ? sizeof(sin) : 0);
+        ssize_t r = ::sendto(fd, g_mem + buf, len, (flags & 0x1u) ? MSG_OOB : 0,
+                             to_va ? reinterpret_cast<struct sockaddr*>(&sin) : nullptr, to_va ? sizeof(sin) : 0);
         if (r < 0) { g_wsa_last_error = map_errno_to_wsa(errno); ret_stdcall(c, 6, 0xFFFFFFFFu); return; }
         ret_stdcall(c, 6, static_cast<uint32_t>(r));
     });
-    ws("Ordinal_18", [](X86Context* c) { // select
+    ws("Ordinal_18", [](X86Context* c) { // select (implemented via poll() to avoid FD_SETSIZE=1024 cap)
         uint32_t rfds_va = stack_arg(c, 1), wfds_va = stack_arg(c, 2), efds_va = stack_arg(c, 3), tv_va = stack_arg(c, 4);
-        fd_set rset, wset, eset, orig_eset;
-        FD_ZERO(&rset); FD_ZERO(&wset); FD_ZERO(&eset); FD_ZERO(&orig_eset);
-        int maxfd = -1;
-        auto load_set = [&](uint32_t va, fd_set& s) {
+        struct PollEntry { int fd; short req; };
+        std::vector<int> rlist, wlist, elist;
+        std::unordered_map<int, size_t> fd_idx;
+        std::vector<struct pollfd> pfds;
+        auto add_set = [&](uint32_t va, std::vector<int>& out_list, short ev) {
             if (!va) return;
             uint32_t cnt = std::min(mem_r32(va), 64u);
+            out_list.reserve(cnt);
             for (uint32_t i = 0; i < cnt; ++i) {
                 int fd = static_cast<int>(mem_r32(va + 4u + i * 4u));
-                if (fd >= 0 && fd < FD_SETSIZE) { FD_SET(fd, &s); if (fd > maxfd) maxfd = fd; }
+                if (fd < 0) continue;
+                out_list.push_back(fd);
+                auto [it, inserted] = fd_idx.emplace(fd, pfds.size());
+                if (inserted) pfds.push_back(pollfd{fd, ev, 0});
+                else pfds[it->second].events |= ev;
             }
         };
-        load_set(rfds_va, rset); load_set(wfds_va, wset); load_set(efds_va, eset);
-        orig_eset = eset;
-        struct timeval tv{}; struct timeval* tvp = nullptr;
-        if (tv_va) { tv.tv_sec = static_cast<time_t>(mem_r32(tv_va)); tv.tv_usec = static_cast<suseconds_t>(mem_r32(tv_va + 4)); tvp = &tv; }
-        if (maxfd < 0) { ret_stdcall(c, 5, 0); return; }
-        int rc = ::select(maxfd + 1, rfds_va ? &rset : nullptr, wfds_va ? &wset : nullptr, efds_va ? &eset : nullptr, tvp);
-        if (rc < 0) { g_wsa_last_error = map_errno_to_wsa(errno); ret_stdcall(c, 5, 0xFFFFFFFFu); return; }
-        // Winsock2 reports failed non-blocking connect() in efds rather than wfds
-        if (wfds_va && efds_va && rc > 0) {
-            for (int fd = 0; fd <= maxfd; ++fd) {
-                if (FD_ISSET(fd, &wset) && FD_ISSET(fd, &orig_eset)) {
+        add_set(rfds_va, rlist, POLLIN);
+        add_set(wfds_va, wlist, POLLOUT);
+        add_set(efds_va, elist, POLLPRI);
+
+        int timeout_ms = -1;
+        if (tv_va) {
+            uint32_t sec = mem_r32(tv_va), usec = mem_r32(tv_va + 4);
+            uint64_t ms64 = static_cast<uint64_t>(sec) * 1000ULL + (usec + 999ULL) / 1000ULL;
+            timeout_ms = static_cast<int>(std::min<uint64_t>(ms64, static_cast<uint64_t>(INT32_MAX)));
+        }
+        if (pfds.empty()) { ret_stdcall(c, 5, 0); return; }
+        int pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeout_ms);
+        if (pr < 0) { g_wsa_last_error = map_errno_to_wsa(errno); ret_stdcall(c, 5, 0xFFFFFFFFu); return; }
+
+        std::unordered_map<int, uint8_t> out_mask; // bit0=R, bit1=W, bit2=E
+        uint32_t total_ready = 0;
+        if (pr > 0) {
+            for (const auto& p : pfds) {
+                uint8_t m = 0;
+                if (p.revents & (POLLIN | POLLHUP)) m |= 1u;
+                if (p.revents & POLLOUT) m |= 2u;
+                if (p.revents & (POLLPRI | POLLERR | POLLNVAL)) m |= 4u;
+                // Winsock2 reports failed non-blocking connect() in efds rather than wfds;
+                // cache any non-zero SO_ERROR so guest getsockopt(SO_ERROR) still sees it!
+                if ((m & 2u) && std::find(elist.begin(), elist.end(), p.fd) != elist.end()) {
                     int so_err = 0;
                     socklen_t sl = sizeof(so_err);
-                    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err != 0) {
-                        FD_CLR(fd, &wset);
-                        FD_SET(fd, &eset);
+                    if (::getsockopt(p.fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err != 0) {
+                        {
+                            std::lock_guard<std::mutex> slk(g_so_err_mtx);
+                            g_cached_so_error[p.fd] = so_err;
+                        }
+                        m = static_cast<uint8_t>((m & ~2u) | 4u);
                     }
                 }
+                if (m) out_mask[p.fd] = m;
             }
         }
-        auto store_set = [&](uint32_t va, const fd_set& s) {
+        auto store_set = [&](uint32_t va, const std::vector<int>& lst, uint8_t bit) {
             if (!va) return;
-            uint32_t cnt = std::min(mem_r32(va), 64u), out_n = 0;
-            for (uint32_t i = 0; i < cnt; ++i) {
-                uint32_t fd = mem_r32(va + 4u + i * 4u);
-                if (fd < FD_SETSIZE && FD_ISSET(fd, &s)) mem_w32(va + 4u + (out_n++) * 4u, fd);
+            uint32_t out_n = 0;
+            for (int fd : lst) {
+                auto it = out_mask.find(fd);
+                if (it != out_mask.end() && (it->second & bit)) {
+                    mem_w32(va + 4u + (out_n++) * 4u, static_cast<uint32_t>(fd));
+                }
             }
             mem_w32(va, out_n);
+            total_ready += out_n;
         };
-        store_set(rfds_va, rset); store_set(wfds_va, wset); store_set(efds_va, eset);
-        ret_stdcall(c, 5, static_cast<uint32_t>(rc));
+        store_set(rfds_va, rlist, 1u);
+        store_set(wfds_va, wlist, 2u);
+        store_set(efds_va, elist, 4u);
+        ret_stdcall(c, 5, total_ready);
     });
     ws("WSACreateEvent", [](X86Context* c) {
         auto h = std::make_shared<WinHandle>(); h->kind = HandleKind::Event; h->manual_reset = true;
@@ -828,7 +935,7 @@ void register_winmm_net() {
                     hs.reserve(cnt);
                     for (uint32_t i = 0; i < cnt; ++i) {
                         if (auto h = HandleTable::instance().get(events[i])) {
-                            h->multi_waiters.fetch_add(1, std::memory_order_acq_rel);
+                            h->multi_waiters.fetch_add(1, std::memory_order_seq_cst);
                             hs.push_back(h);
                         }
                     }
@@ -840,7 +947,7 @@ void register_winmm_net() {
                     if (!any_sig) {
                         HandleTable::instance().wait_cv().wait_for(lk, std::chrono::milliseconds(slice_ms));
                     }
-                    for (auto& h : hs) h->multi_waiters.fetch_sub(1, std::memory_order_acq_rel);
+                    for (auto& h : hs) h->multi_waiters.fetch_sub(1, std::memory_order_seq_cst);
                 }
             }
 
@@ -863,17 +970,30 @@ void register_winmm_net() {
 
         PendingWsaOp copy{};
         bool found = false;
-        {
-            std::lock_guard<std::mutex> lk(g_ov_mtx);
-            auto it = g_ov_ops.find(ov_va);
-            if (it != g_ov_ops.end()) {
-                found = true;
-                if (!it->second.completed) {
-                    try_complete_recv(it->second, !fwait);
+        for (;;) {
+            int wait_fd = -1;
+            {
+                std::lock_guard<std::mutex> lk(g_ov_mtx);
+                auto it = g_ov_ops.find(ov_va);
+                if (it != g_ov_ops.end()) {
+                    found = true;
+                    if (!it->second.completed) {
+                        // NEVER call blocking recvmsg while holding g_ov_mtx (deadlocks closesocket!)
+                        try_complete_recv(it->second, true);
+                    }
+                    copy = it->second;
+                    if (it->second.completed) {
+                        g_ov_ops.erase(it);
+                        break;
+                    }
+                    wait_fd = it->second.fd;
+                } else {
+                    break;
                 }
-                copy = it->second;
-                if (it->second.completed) g_ov_ops.erase(it);
             }
+            if (!fwait || wait_fd <= 2) break;
+            struct pollfd pfd{wait_fd, POLLIN, 0};
+            ::poll(&pfd, 1, 10); // Released g_ov_mtx: closesocket() can cancel cleanly!
         }
         if (!found) { g_wsa_last_error = 10022; ret_stdcall(c, 5, 0); return; }
         if (!copy.completed) { g_wsa_last_error = 996; ret_stdcall(c, 5, 0); return; } // WSA_IO_INCOMPLETE

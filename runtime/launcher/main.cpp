@@ -20,22 +20,61 @@
 #include <string>
 #include <vector>
 
-static thread_local X86Context* g_crash_ctx = nullptr;
+namespace bp::win32 {
+thread_local X86Context* g_crash_ctx = nullptr;
+}
+
+static void write_str_fd(const char* s) {
+    size_t n = 0;
+    while (s[n]) ++n;
+    (void)::write(STDERR_FILENO, s, n);
+}
+
+static void write_hex_fd(uint64_t v, int digits) {
+    char buf[20];
+    static const char kHex[] = "0123456789ABCDEF";
+    for (int i = digits - 1; i >= 0; --i) {
+        buf[i] = kHex[v & 0xFu];
+        v >>= 4;
+    }
+    (void)::write(STDERR_FILENO, buf, static_cast<size_t>(digits));
+}
+
+static void write_dec_fd(int v) {
+    char buf[16];
+    int p = 0;
+    if (v < 0) { buf[p++] = '-'; v = -v; }
+    char rev[16];
+    int r = 0;
+    do { rev[r++] = static_cast<char>('0' + (v % 10)); v /= 10; } while (v > 0);
+    while (r > 0) buf[p++] = rev[--r];
+    (void)::write(STDERR_FILENO, buf, static_cast<size_t>(p));
+}
 
 static void crash_handler(int sig, siginfo_t* info, void* /*uctx*/) {
     uintptr_t addr = reinterpret_cast<uintptr_t>(info ? info->si_addr : nullptr);
     uintptr_t base = reinterpret_cast<uintptr_t>(g_mem);
+    write_str_fd("\n[CRASH] Signal ");
+    write_dec_fd(sig);
+    write_str_fd(" at host 0x");
+    write_hex_fd(addr, 16);
     if (base && addr >= base && addr < base + 0x100000000ULL) {
-        std::fprintf(stderr, "\n[CRASH] Signal %d at host %p -> GUEST VA 0x%08llX\n",
-                     sig, info->si_addr, static_cast<unsigned long long>(addr - base));
-    } else {
-        std::fprintf(stderr, "\n[CRASH] Signal %d at host %p (g_mem=%p)\n",
-                     sig, info ? info->si_addr : nullptr, static_cast<void*>(g_mem));
+        write_str_fd(" -> GUEST VA 0x");
+        write_hex_fd(addr - base, 8);
     }
-    if (g_crash_ctx) {
-        auto* c = g_crash_ctx;
-        std::fprintf(stderr, "  EAX=0x%08X EBX=0x%08X ECX=0x%08X EDX=0x%08X\n", c->eax, c->ebx, c->ecx, c->edx);
-        std::fprintf(stderr, "  ESI=0x%08X EDI=0x%08X EBP=0x%08X ESP=0x%08X\n", c->esi, c->edi, c->ebp, c->esp);
+    write_str_fd("\n");
+    if (bp::win32::g_crash_ctx) {
+        auto* c = bp::win32::g_crash_ctx;
+        write_str_fd("  TID="); write_dec_fd(static_cast<int>(c->thread_id));
+        write_str_fd(" EAX=0x"); write_hex_fd(c->eax, 8);
+        write_str_fd(" EBX=0x"); write_hex_fd(c->ebx, 8);
+        write_str_fd(" ECX=0x"); write_hex_fd(c->ecx, 8);
+        write_str_fd(" EDX=0x"); write_hex_fd(c->edx, 8);
+        write_str_fd("\n  ESI=0x"); write_hex_fd(c->esi, 8);
+        write_str_fd(" EDI=0x"); write_hex_fd(c->edi, 8);
+        write_str_fd(" EBP=0x"); write_hex_fd(c->ebp, 8);
+        write_str_fd(" ESP=0x"); write_hex_fd(c->esp, 8);
+        write_str_fd("\n");
     }
     void* bt[40];
     int n = backtrace(bt, 40);
@@ -43,10 +82,18 @@ static void crash_handler(int sig, siginfo_t* info, void* /*uctx*/) {
     _exit(128 + sig);
 }
 
+static char g_alt_sig_stack[65536];
+
 static void install_crash_handler() {
+    stack_t ss{};
+    ss.ss_sp = g_alt_sig_stack;
+    ss.ss_size = sizeof(g_alt_sig_stack);
+    ss.ss_flags = 0;
+    sigaltstack(&ss, nullptr);
+
     struct sigaction sa{};
     sa.sa_sigaction = crash_handler;
-    sa.sa_flags = SA_SIGINFO;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, nullptr);
     sigaction(SIGBUS, &sa, nullptr);
@@ -73,7 +120,7 @@ static std::string read_saved_game_dir(const std::string& save_dir) {
     std::ifstream f(std::filesystem::path(save_dir) / "game_path.txt");
     std::string line;
     if (std::getline(f, line)) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
             line.pop_back();
         }
         return line;
@@ -168,12 +215,6 @@ int main(int argc, char** argv) {
     bp::win32::VFS::instance().init(game_dir, save_dir);
     bp::win32::VFS::instance().ensure_default_config(desktop.width, desktop.height);
 
-    // 1b. Kick off background pre-warming of Metal GPU + MTLBinaryArchive + BPH7 ShaderCache,
-    //     CoreAudio AudioUnit, and AVFoundation webcam discovery while PE & dispatch initialize.
-    bp::win32::prewarm_d3d9_metal();
-    bp::win32::prewarm_audio();
-    bp::video::prewarm_webcam_enumeration();
-
     // 2. Reserve 4 GiB guest memory & load original BurnoutParadise.exe PE image
     auto& mem = bp::GuestMemory::instance();
     if (!mem.init()) return 1;
@@ -189,6 +230,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // 2b. Register shutdown hooks, then kick off background pre-warming of Metal/Audio/Webcam
+    std::atexit(bp::win32::shutdown_d3d9_metal);
+    std::atexit(bp::win32::shutdown_audio);
+    std::atexit(bp::video::shutdown_webcam);
+    bp::win32::prewarm_d3d9_metal();
+    bp::win32::prewarm_audio();
+    bp::video::prewarm_webcam_enumeration();
+
     // 3. Register all Win32 / DirectX / Audio / Input HLE handlers & initialize dispatch/IAT
     bp::win32::register_kernel32();
     bp::win32::register_user32_gdi();
@@ -199,8 +248,6 @@ int main(int argc, char** argv) {
     bp::win32::register_audio();
     bp::win32::register_input();
     bp::Dispatch::instance().init();
-    std::atexit(bp::win32::shutdown_d3d9_metal);
-    std::atexit(bp::video::shutdown_webcam);
 
     // 4. Create main thread X86Context, stack, and TEB
     X86Context ctx{};
@@ -210,7 +257,7 @@ int main(int argc, char** argv) {
     uint32_t teb_va = 0;
     ctx.esp = mem.alloc_thread_stack_and_teb(1u, teb_va);
     ctx.fs_base = teb_va;
-    g_crash_ctx = &ctx;
+    bp::win32::g_crash_ctx = &ctx;
 
     std::cerr << "[Boot] Entering statically recompiled WinMainCRTStartup at 0x"
               << std::hex << g_recomp_entry_va << " (esp=0x" << ctx.esp

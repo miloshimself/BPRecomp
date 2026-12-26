@@ -41,6 +41,8 @@ struct WindowInfo {
 
 std::mutex g_ui_mtx;
 std::unordered_map<std::string, uint32_t> g_class_wndproc;
+std::unordered_map<uint32_t, std::string> g_atom_to_class;
+uint32_t g_next_atom = 0xC001u;
 std::unordered_map<uint32_t, WindowInfo> g_windows;
 std::deque<WinMsg> g_msg_queue;
 uint32_t g_next_hwnd = 0x00010010u;
@@ -52,12 +54,31 @@ std::atomic<bool> g_cursor_is_null{false};
 std::atomic<uint32_t> g_current_hcursor{0x00010002u};
 std::atomic<int32_t> g_mouse_wheel_accum{0};
 
+void push_win_msg_locked(const WinMsg& m) {
+    if (m.msg == 0x0200u && !g_msg_queue.empty() && g_msg_queue.back().msg == 0x0200u) {
+        g_msg_queue.back() = m; // Coalesce consecutive WM_MOUSEMOVE
+        return;
+    }
+    if (g_msg_queue.size() >= 2048) g_msg_queue.pop_front();
+    g_msg_queue.push_back(m);
+}
+
 uint32_t sdl_scancode_to_vk(SDL_Scancode sc) {
     if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z) return 0x41u + static_cast<uint32_t>(sc - SDL_SCANCODE_A);
     if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9) return 0x31u + static_cast<uint32_t>(sc - SDL_SCANCODE_1);
     if (sc == SDL_SCANCODE_0) return 0x30u;
     if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12) return 0x70u + static_cast<uint32_t>(sc - SDL_SCANCODE_F1);
+    if (sc >= SDL_SCANCODE_KP_1 && sc <= SDL_SCANCODE_KP_9) return 0x61u + static_cast<uint32_t>(sc - SDL_SCANCODE_KP_1);
     switch (sc) {
+        case SDL_SCANCODE_KP_0:       return 0x60u; // VK_NUMPAD0
+        case SDL_SCANCODE_KP_MULTIPLY:return 0x6Au;
+        case SDL_SCANCODE_KP_PLUS:    return 0x6Bu;
+        case SDL_SCANCODE_KP_MINUS:   return 0x6Du;
+        case SDL_SCANCODE_KP_PERIOD:  return 0x6Eu;
+        case SDL_SCANCODE_KP_DIVIDE:  return 0x6Fu;
+        case SDL_SCANCODE_CAPSLOCK:   return 0x14u; // VK_CAPITAL
+        case SDL_SCANCODE_LGUI:       return 0x5Bu; // VK_LWIN
+        case SDL_SCANCODE_RGUI:       return 0x5Cu; // VK_RWIN
         case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: return 0x0Du; // VK_RETURN
         case SDL_SCANCODE_ESCAPE:     return 0x1Bu; // VK_ESCAPE
         case SDL_SCANCODE_BACKSPACE:  return 0x08u; // VK_BACK
@@ -83,6 +104,11 @@ uint32_t sdl_scancode_to_vk(SDL_Scancode sc) {
         case SDL_SCANCODE_SLASH:      return 0xBFu; // VK_OEM_2
         case SDL_SCANCODE_SEMICOLON:  return 0xBAu; // VK_OEM_1
         case SDL_SCANCODE_APOSTROPHE: return 0xDEu; // VK_OEM_7
+        case SDL_SCANCODE_GRAVE:      return 0xC0u; // VK_OEM_3
+        case SDL_SCANCODE_LEFTBRACKET:return 0xDBu; // VK_OEM_4
+        case SDL_SCANCODE_BACKSLASH:  return 0xDCu; // VK_OEM_5
+        case SDL_SCANCODE_RIGHTBRACKET:return 0xDDu;// VK_OEM_6
+        case SDL_SCANCODE_NONUSBACKSLASH:return 0xE2u; // VK_OEM_102
         default: return 0u;
     }
 }
@@ -282,23 +308,27 @@ void pump_sdl_events() {
                     break;
                 }
                 uint32_t vk = sdl_scancode_to_vk(ev.key.scancode);
-                m.msg = 0x0100u; // WM_KEYDOWN
-                m.wparam = vk ? vk : static_cast<uint32_t>(ev.key.key);
-                g_msg_queue.push_back(m);
-                // Control keys that Win32 TranslateMessage converts to WM_CHAR
-                if (vk == 0x08u || vk == 0x0Du || vk == 0x1Bu || vk == 0x09u) {
-                    WinMsg cm = m;
-                    cm.msg = 0x0102u; // WM_CHAR
-                    cm.wparam = vk;
-                    g_msg_queue.push_back(cm);
+                if (vk != 0) {
+                    m.msg = 0x0100u; // WM_KEYDOWN
+                    m.wparam = vk;
+                    push_win_msg_locked(m);
+                    // Control keys that Win32 TranslateMessage converts to WM_CHAR
+                    if (vk == 0x08u || vk == 0x0Du || vk == 0x1Bu || vk == 0x09u) {
+                        WinMsg cm = m;
+                        cm.msg = 0x0102u; // WM_CHAR
+                        cm.wparam = vk;
+                        push_win_msg_locked(cm);
+                    }
                 }
                 break;
             }
             case SDL_EVENT_KEY_UP: {
                 uint32_t vk = sdl_scancode_to_vk(ev.key.scancode);
-                m.msg = 0x0101u; // WM_KEYUP
-                m.wparam = vk ? vk : static_cast<uint32_t>(ev.key.key);
-                g_msg_queue.push_back(m);
+                if (vk != 0) {
+                    m.msg = 0x0101u; // WM_KEYUP
+                    m.wparam = vk;
+                    push_win_msg_locked(m);
+                }
                 break;
             }
             case SDL_EVENT_TEXT_INPUT: {
@@ -308,7 +338,7 @@ void pump_sdl_events() {
                             WinMsg cm = m;
                             cm.msg = 0x0102u; // WM_CHAR
                             cm.wparam = static_cast<uint32_t>(*p);
-                            g_msg_queue.push_back(cm);
+                            push_win_msg_locked(cm);
                         }
                     }
                 }
@@ -321,7 +351,7 @@ void pump_sdl_events() {
                 m.wparam = current_mk_flags();
                 m.lparam = (static_cast<uint32_t>(my & 0xFFFF) << 16) | static_cast<uint32_t>(mx & 0xFFFF);
                 m.pt_x = mx; m.pt_y = my;
-                g_msg_queue.push_back(m);
+                push_win_msg_locked(m);
                 break;
             }
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -336,7 +366,7 @@ void pump_sdl_events() {
                 m.wparam = current_mk_flags();
                 m.lparam = (static_cast<uint32_t>(my & 0xFFFF) << 16) | static_cast<uint32_t>(mx & 0xFFFF);
                 m.pt_x = mx; m.pt_y = my;
-                g_msg_queue.push_back(m);
+                push_win_msg_locked(m);
                 break;
             }
             case SDL_EVENT_MOUSE_WHEEL: {
@@ -350,7 +380,7 @@ void pump_sdl_events() {
                     m.wparam = (static_cast<uint32_t>(static_cast<int16_t>(delta)) << 16) | current_mk_flags();
                     m.lparam = (static_cast<uint32_t>(static_cast<int32_t>(my) & 0xFFFF) << 16) |
                                static_cast<uint32_t>(static_cast<int32_t>(mx) & 0xFFFF);
-                    g_msg_queue.push_back(m);
+                    push_win_msg_locked(m);
                 }
                 break;
             }
@@ -360,7 +390,7 @@ void pump_sdl_events() {
             case SDL_EVENT_JOYSTICK_REMOVED: {
                 m.msg = 0x0219u; // WM_DEVICECHANGE
                 m.wparam = 0x0007u; // DBT_DEVNODES_CHANGED
-                g_msg_queue.push_back(m);
+                push_win_msg_locked(m);
                 break;
             }
             default:
@@ -382,42 +412,82 @@ uint32_t call_wndproc(X86Context* ctx, uint32_t wndproc_va, uint32_t hwnd, uint3
     return sub.eax;
 }
 
-// Guest cdecl wsprintfA formatter
+// Guest cdecl wsprintfA formatter (LP64-safe, supports %I64, %*, width/precision on %s, 1024-char Win32 cap)
 uint32_t format_wsprintf_a(X86Context* c, uint32_t dst_va, uint32_t fmt_va, uint32_t first_arg_idx) {
     std::string fmt = read_guest_cstr(fmt_va);
     std::string out;
     uint32_t ai = first_arg_idx;
-    for (size_t i = 0; i < fmt.size(); ++i) {
+    for (size_t i = 0; i < fmt.size() && out.size() < 1024u; ++i) {
         if (fmt[i] != '%' || i + 1 >= fmt.size()) {
             out.push_back(fmt[i]);
             continue;
         }
         if (fmt[i + 1] == '%') { out.push_back('%'); ++i; continue; }
         std::string spec = "%";
+        bool is_64 = false;
         ++i;
-        while (i < fmt.size() && std::strchr("-+ #0123456789.*lhI", fmt[i])) {
-            spec.push_back(fmt[i++]);
+        while (i < fmt.size() && std::strchr("-+ #0123456789.*", fmt[i])) {
+            if (fmt[i] == '*') {
+                spec += std::to_string(static_cast<int32_t>(stack_arg(c, ai++)));
+                ++i;
+            } else {
+                spec.push_back(fmt[i++]);
+            }
+        }
+        // Parse Win32 length modifiers (l, h, I64, I32, ll)
+        if (i + 2 < fmt.size() && fmt[i] == 'I' && fmt[i + 1] == '6' && fmt[i + 2] == '4') {
+            is_64 = true; i += 3;
+        } else if (i + 2 < fmt.size() && fmt[i] == 'I' && fmt[i + 1] == '3' && fmt[i + 2] == '2') {
+            i += 3;
+        } else if (i + 1 < fmt.size() && fmt[i] == 'l' && fmt[i + 1] == 'l') {
+            is_64 = true; i += 2;
+        } else if (i < fmt.size() && (fmt[i] == 'l' || fmt[i] == 'h' || fmt[i] == 'I')) {
+            ++i;
         }
         if (i >= fmt.size()) break;
         char conv = fmt[i];
-        spec.push_back(conv);
-        uint32_t v = stack_arg(c, ai++);
-        char tmp[512];
-        if (conv == 's') {
+        char tmp[1040];
+        if (conv == 's' || conv == 'S') {
+            uint32_t v = stack_arg(c, ai++);
             std::string s = read_guest_cstr(v);
-            out += s;
-        } else if (conv == 'c') {
+            spec.push_back('s');
+            std::snprintf(tmp, sizeof(tmp), spec.c_str(), s.c_str());
+            out += tmp;
+        } else if (conv == 'c' || conv == 'C') {
+            uint32_t v = stack_arg(c, ai++);
             out.push_back(static_cast<char>(v & 0xFFu));
         } else if (conv == 'd' || conv == 'i') {
-            std::snprintf(tmp, sizeof(tmp), spec.c_str(), static_cast<int32_t>(v));
+            if (is_64) {
+                uint64_t lo = stack_arg(c, ai++);
+                uint64_t hi = stack_arg(c, ai++);
+                spec += "ll"; spec.push_back(conv);
+                std::snprintf(tmp, sizeof(tmp), spec.c_str(), static_cast<long long>(lo | (hi << 32)));
+            } else {
+                spec.push_back(conv);
+                std::snprintf(tmp, sizeof(tmp), spec.c_str(), static_cast<int32_t>(stack_arg(c, ai++)));
+            }
             out += tmp;
-        } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o' || conv == 'p') {
-            std::snprintf(tmp, sizeof(tmp), spec.c_str(), v);
+        } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+            if (is_64) {
+                uint64_t lo = stack_arg(c, ai++);
+                uint64_t hi = stack_arg(c, ai++);
+                spec += "ll"; spec.push_back(conv);
+                std::snprintf(tmp, sizeof(tmp), spec.c_str(), static_cast<unsigned long long>(lo | (hi << 32)));
+            } else {
+                spec.push_back(conv);
+                std::snprintf(tmp, sizeof(tmp), spec.c_str(), stack_arg(c, ai++));
+            }
+            out += tmp;
+        } else if (conv == 'p') {
+            spec.push_back('p');
+            std::snprintf(tmp, sizeof(tmp), spec.c_str(), reinterpret_cast<void*>(static_cast<uintptr_t>(stack_arg(c, ai++))));
             out += tmp;
         } else {
+            spec.push_back(conv);
             out += spec;
         }
     }
+    if (out.size() > 1024u) out.resize(1024u);
     if (dst_va) {
         std::memcpy(g_mem + dst_va, out.data(), out.size());
         g_mem[dst_va + out.size()] = 0;
@@ -470,34 +540,41 @@ SDL_Window* get_main_sdl_window() {
 
 void register_user32_gdi() {
     auto& d = Dispatch::instance();
-    auto u = [&](const char* name, ThunkHandler h) { d.register_import("USER32.dll", name, h); };
-    auto g = [&](const char* name, ThunkHandler h) { d.register_import("GDI32.dll", name, h); };
+    auto u = [&](const char* name, auto&& h) { d.register_import("USER32.dll", name, std::forward<decltype(h)>(h)); };
+    auto g = [&](const char* name, auto&& h) { d.register_import("GDI32.dll", name, std::forward<decltype(h)>(h)); };
 
     u("RegisterClassA", [](X86Context* c) {
         uint32_t wc = stack_arg(c, 0);
+        uint32_t atom = 0xC001u;
         if (wc) {
             uint32_t proc = mem_r32(wc + 4);
             std::string cls = read_guest_cstr(mem_r32(wc + 36));
             std::lock_guard<std::mutex> lk(g_ui_mtx);
             g_class_wndproc[cls] = proc;
+            atom = g_next_atom++;
+            g_atom_to_class[atom] = cls;
         }
-        ret_stdcall(c, 1, 0xC001u);
+        ret_stdcall(c, 1, atom);
     });
     u("RegisterClassExA", [](X86Context* c) {
         uint32_t wc = stack_arg(c, 0);
+        uint32_t atom = 0xC002u;
         if (wc) {
             uint32_t proc = mem_r32(wc + 8);
             std::string cls = read_guest_cstr(mem_r32(wc + 40));
             std::lock_guard<std::mutex> lk(g_ui_mtx);
             g_class_wndproc[cls] = proc;
+            atom = g_next_atom++;
+            g_atom_to_class[atom] = cls;
         }
-        ret_stdcall(c, 1, 0xC002u);
+        ret_stdcall(c, 1, atom);
     });
     u("UnregisterClassA", [](X86Context* c) { ret_stdcall(c, 2, 1); });
     u("GetClassInfoExA", [](X86Context* c) { ret_stdcall(c, 3, 0); });
     u("CreateWindowExA", [](X86Context* c) {
         uint32_t ex = stack_arg(c, 0);
-        std::string cls = (stack_arg(c, 1) > 0xFFFFu) ? read_guest_cstr(stack_arg(c, 1)) : "ATOM";
+        uint32_t cls_arg = stack_arg(c, 1);
+        std::string cls = (cls_arg > 0xFFFFu) ? read_guest_cstr(cls_arg) : "";
         std::string title = read_guest_cstr(stack_arg(c, 2));
         uint32_t style = stack_arg(c, 3);
         int32_t w = static_cast<int32_t>(stack_arg(c, 6));
@@ -505,18 +582,22 @@ void register_user32_gdi() {
         if (w <= 0 || w == static_cast<int32_t>(0x80000000u)) w = 1280;
         if (h <= 0 || h == static_cast<int32_t>(0x80000000u)) h = 720;
 
-        ensure_sdl();
         WindowInfo wi;
-        wi.hwnd = g_next_hwnd++;
         wi.style = style;
         wi.exstyle = ex;
         wi.width = w;
         wi.height = h;
-        wi.class_name = cls;
         wi.title = title.empty() ? "Burnout Paradise: The Ultimate Box" : title;
         {
             std::lock_guard<std::mutex> lk(g_ui_mtx);
+            if (cls.empty()) {
+                auto ait = g_atom_to_class.find(cls_arg);
+                cls = (ait != g_atom_to_class.end()) ? ait->second : "ATOM";
+            }
+            wi.class_name = cls;
+            ensure_sdl();
             init_display_modes_locked();
+            wi.hwnd = g_next_hwnd++;
             wi.wndproc_va = g_class_wndproc[cls];
             if (g_main_hwnd == 0) {
                 SDL_WindowFlags wflags = SDL_WINDOW_METAL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
@@ -548,9 +629,10 @@ void register_user32_gdi() {
         std::lock_guard<std::mutex> lk(g_ui_mtx);
         auto it = g_windows.find(hwnd);
         if (it != g_windows.end()) {
-            if (it->second.sdl_win) SDL_DestroyWindow(it->second.sdl_win);
+            if (it->second.sdl_win && pthread_main_np()) SDL_DestroyWindow(it->second.sdl_win);
             g_windows.erase(it);
         }
+        if (hwnd == g_main_hwnd) g_main_hwnd = 0;
         ret_stdcall(c, 1, 1);
     });
     u("IsWindow", [](X86Context* c) {
@@ -566,7 +648,7 @@ void register_user32_gdi() {
             auto it = g_windows.find(hwnd);
             if (it != g_windows.end()) {
                 wndproc = it->second.wndproc_va;
-                if (cmd != 0 && it->second.sdl_win) SDL_RaiseWindow(it->second.sdl_win);
+                if (cmd != 0 && it->second.sdl_win && pthread_main_np()) SDL_RaiseWindow(it->second.sdl_win);
             }
         }
         if (cmd != 0 && wndproc) {
@@ -682,23 +764,57 @@ void register_user32_gdi() {
         auto it = g_windows.find(hwnd);
         if (it != g_windows.end()) {
             it->second.title = t;
-            if (it->second.sdl_win) SDL_SetWindowTitle(it->second.sdl_win, t.c_str());
+            if (it->second.sdl_win && pthread_main_np()) SDL_SetWindowTitle(it->second.sdl_win, t.c_str());
         }
         ret_stdcall(c, 2, 1);
     });
     u("SetWindowTextW", [](X86Context* c) { ret_stdcall(c, 2, 1); });
-    u("GetWindowTextA", [](X86Context* c) { ret_stdcall(c, 3, write_guest_cstr(stack_arg(c, 1), stack_arg(c, 2), "Burnout Paradise")); });
-    u("GetWindowTextLengthA", [](X86Context* c) { ret_stdcall(c, 1, 16); });
-    u("GetClassNameA", [](X86Context* c) { ret_stdcall(c, 3, write_guest_cstr(stack_arg(c, 1), stack_arg(c, 2), "BurnoutParadiseWindowClass")); });
+    u("GetWindowTextA", [](X86Context* c) {
+        uint32_t hwnd = stack_arg(c, 0), buf = stack_arg(c, 1), cap = stack_arg(c, 2);
+        std::string t = "Burnout Paradise";
+        {
+            std::lock_guard<std::mutex> lk(g_ui_mtx);
+            auto it = g_windows.find(hwnd);
+            if (it != g_windows.end()) t = it->second.title;
+        }
+        ret_stdcall(c, 3, write_guest_cstr(buf, cap, t));
+    });
+    u("GetWindowTextLengthA", [](X86Context* c) {
+        uint32_t hwnd = stack_arg(c, 0);
+        uint32_t len = 16;
+        {
+            std::lock_guard<std::mutex> lk(g_ui_mtx);
+            auto it = g_windows.find(hwnd);
+            if (it != g_windows.end()) len = static_cast<uint32_t>(it->second.title.size());
+        }
+        ret_stdcall(c, 1, len);
+    });
+    u("GetClassNameA", [](X86Context* c) {
+        uint32_t hwnd = stack_arg(c, 0), buf = stack_arg(c, 1), cap = stack_arg(c, 2);
+        std::string cls = "BurnoutParadiseWindowClass";
+        {
+            std::lock_guard<std::mutex> lk(g_ui_mtx);
+            auto it = g_windows.find(hwnd);
+            if (it != g_windows.end() && !it->second.class_name.empty()) cls = it->second.class_name;
+        }
+        ret_stdcall(c, 3, write_guest_cstr(buf, cap, cls));
+    });
 
     // Message pump
     u("PeekMessageA", [](X86Context* c) {
-        uint32_t msg_va = stack_arg(c, 0), rem = stack_arg(c, 4);
+        uint32_t msg_va = stack_arg(c, 0);
+        uint32_t fmin = stack_arg(c, 2), fmax = stack_arg(c, 3);
+        uint32_t rem = stack_arg(c, 4);
         std::lock_guard<std::mutex> lk(g_ui_mtx);
         pump_sdl_events();
         if (g_msg_queue.empty()) { ret_stdcall(c, 5, 0); return; }
-        WinMsg m = g_msg_queue.front();
-        if (rem & 1u) g_msg_queue.pop_front();
+        auto it = g_msg_queue.begin();
+        if (fmin != 0 || fmax != 0) {
+            while (it != g_msg_queue.end() && (it->msg < fmin || (fmax != 0 && it->msg > fmax))) ++it;
+            if (it == g_msg_queue.end()) { ret_stdcall(c, 5, 0); return; }
+        }
+        WinMsg m = *it;
+        if (rem & 1u) g_msg_queue.erase(it);
         if (msg_va) {
             mem_w32(msg_va + 0, m.hwnd); mem_w32(msg_va + 4, m.msg);
             mem_w32(msg_va + 8, m.wparam); mem_w32(msg_va + 12, m.lparam);
@@ -748,10 +864,25 @@ void register_user32_gdi() {
     u("RegisterWindowMessageA", [](X86Context* c) { ret_stdcall(c, 1, 0xC100u); });
     u("GetQueueStatus", [](X86Context* c) { ret_stdcall(c, 1, 0); });
     u("MsgWaitForMultipleObjects", [](X86Context* c) {
-        uint32_t cnt = stack_arg(c, 0), arr = stack_arg(c, 1), ms = stack_arg(c, 3);
+        uint32_t cnt = stack_arg(c, 0), arr = stack_arg(c, 1);
+        bool wait_all = stack_arg(c, 2) != 0;
+        uint32_t ms = stack_arg(c, 3), wake_mask = stack_arg(c, 4);
+        if (wake_mask != 0) {
+            std::lock_guard<std::mutex> lk(g_ui_mtx);
+            pump_sdl_events();
+            if (!g_msg_queue.empty()) { ret_stdcall(c, 5, cnt); return; }
+        }
         if (cnt > 0 && arr) {
-            auto h = HandleTable::instance().get(mem_r32(arr));
-            if (h && h->signaled) { ret_stdcall(c, 5, 0); return; }
+            std::vector<std::shared_ptr<WinHandle>> objs;
+            objs.reserve(std::min(cnt, 64u));
+            for (uint32_t i = 0; i < cnt && i < 64u; ++i) {
+                auto h = HandleTable::instance().get(mem_r32(arr + i * 4u));
+                if (!h) { set_last_error(c, 6u); ret_stdcall(c, 5, 0xFFFFFFFFu); return; }
+                objs.push_back(std::move(h));
+            }
+            uint32_t res = wait_win32_objects(objs, wait_all, ms, c->thread_id);
+            ret_stdcall(c, 5, res);
+            return;
         }
         if (ms > 0) usleep(std::min<uint32_t>(ms, 10u) * 1000u);
         ret_stdcall(c, 5, 0x102u); // WAIT_TIMEOUT
@@ -785,7 +916,7 @@ void register_user32_gdi() {
     u("GetCursorPos", [](X86Context* c) {
         uint32_t pt = stack_arg(c, 0);
         float x = 0, y = 0;
-        SDL_GetMouseState(&x, &y);
+        if (pthread_main_np()) SDL_GetMouseState(&x, &y);
         if (pt) { mem_w32(pt, static_cast<uint32_t>(static_cast<int32_t>(x))); mem_w32(pt + 4, static_cast<uint32_t>(static_cast<int32_t>(y))); }
         ret_stdcall(c, 1, 1);
     });

@@ -274,17 +274,19 @@ std::string Lifter::lift_function(const FunctionInfo& fn) {
         ++ext_calls;
     }
 
-    // Promote X86Context fields into a local non-escaping struct `_lc` for functions with <= 20
-    // external calls (~97% of all 32,890 functions, including all hot DSP/math/physics/job loops).
+    // Promote X86Context fields into a local non-escaping struct `_lc` for functions with <= 96
+    // external calls (~99%+ of all 32,890 functions, including hot DispatchThread dispatchers
+    // func_007D01A0 (61 calls) and func_007D1250 (28 calls) plus all DSP/math/physics/job loops).
     // Because `&_lc` only passes to static inline helpers, LLVM SROA/mem2reg promotes every GPR,
     // EFLAGS bit, and XMM register into native ARM64 registers and dead-eliminates unused flags.
-    bool promote = (ext_calls <= 20);
+    bool promote = (ext_calls <= 96);
     std::string entry_load_s, load_s, save_s;
     if (promote) {
         auto has = [&](const char* tok) { return body.find(tok) != std::string::npos; };
         bool has_pushpop    = has("push32(") || has("pop32(") || has("push16(") || has("pop16(");
         bool has_cmpxchg32  = has("atomic_cmpxchg32(");
         bool has_cmpxchg8b  = has("atomic_cmpxchg8b(");
+        bool has_rdtsc      = has("alu_rdtsc(");
         bool has_eflags_pk  = has("bp_pack_eflags(") || has("bp_unpack_eflags(");
         bool has_fpu        = has("fpu_") || has("ctx->st[");
         bool has_arith_fl   = has_eflags_pk || has_cmpxchg32 || has_cmpxchg8b ||
@@ -303,9 +305,9 @@ std::string Lifter::lift_function(const FunctionInfo& fn) {
             sv << "ctx->" << name << "=_lc." << name << ";";
         };
 
-        if (has("ctx->eax") || has_cmpxchg32 || has_cmpxchg8b) add_field("eax");
+        if (has("ctx->eax") || has_cmpxchg32 || has_cmpxchg8b || has_rdtsc) add_field("eax");
         if (has("ctx->ecx") || has_cmpxchg8b)                  add_field("ecx");
-        if (has("ctx->edx") || has_cmpxchg8b)                  add_field("edx");
+        if (has("ctx->edx") || has_cmpxchg8b || has_rdtsc)     add_field("edx");
         if (has("ctx->ebx") || has_cmpxchg8b)                  add_field("ebx");
         if (has("ctx->esp") || has_pushpop)                    add_field("esp");
         if (has("ctx->ebp"))                                   add_field("ebp");
@@ -435,7 +437,7 @@ bool Lifter::lift_instruction(const FunctionInfo& fn, const cs_insn& insn, std::
             return true;
 
         case X86_INS_RDTSC:
-            out << "    { __BP_SOUT__ bp_rdtsc(__BP_CTX__); __BP_SIN__ }\n";
+            out << "    alu_rdtsc(ctx);\n";
             return true;
 
         // ---- Data Movement ----
@@ -465,9 +467,16 @@ bool Lifter::lift_instruction(const FunctionInfo& fn, const cs_insn& insn, std::
                 const auto& mop = (op0().type == X86_OP_MEM) ? op0() : op1();
                 const auto& rop = (op0().type == X86_OP_MEM) ? op1() : op0();
                 out << "    { uint32_t _a = " << mem_addr(x86, mop.mem)
-                    << "; uint32_t _old = __atomic_exchange_n((uint32_t*)(_m + _a), "
-                    << read_op(x86, rop, 4) << ", __ATOMIC_SEQ_CST); "
+                    << "; uint32_t _old = atomic_xchg32(_a, "
+                    << read_op(x86, rop, 4) << "); "
                     << write_op(x86, rop, "_old", 4) << "; }\n";
+            } else if (op0().type == X86_OP_MEM || op1().type == X86_OP_MEM) {
+                const auto& mop = (op0().type == X86_OP_MEM) ? op0() : op1();
+                const auto& rop = (op0().type == X86_OP_MEM) ? op1() : op0();
+                out << "    { uint32_t _a = " << mem_addr(x86, mop.mem)
+                    << "; " << utype(sz) << " _t = mem_r" << sz_suffix(sz) << "(_a); "
+                    << "mem_w" << sz_suffix(sz) << "(_a, " << read_op(x86, rop, sz) << "); "
+                    << write_op(x86, rop, "_t", sz) << "; }\n";
             } else {
                 out << "    { " << utype(sz) << " _t = " << read_op(x86, op0(), sz) << "; "
                     << write_op(x86, op0(), read_op(x86, op1(), sz), sz) << "; "
@@ -567,7 +576,7 @@ bool Lifter::lift_instruction(const FunctionInfo& fn, const cs_insn& insn, std::
             if (has_lock && op0().type == X86_OP_MEM && sz == 4 && id == X86_INS_ADD) {
                 out << "    { uint32_t _a = " << mem_addr(x86, op0().mem)
                     << "; uint32_t _v = " << read_op(x86, op1(), 4)
-                    << "; uint32_t _o = __atomic_fetch_add((uint32_t*)(_m + _a), _v, __ATOMIC_SEQ_CST); "
+                    << "; uint32_t _o = atomic_add32(_a, _v); "
                     << "(void)alu_add32(ctx, _o, _v, 0); }\n";
             } else {
                 out << "    { " << utype(sz) << " _r = alu_add" << sz_suffix(sz) << "(ctx, "
@@ -583,7 +592,7 @@ bool Lifter::lift_instruction(const FunctionInfo& fn, const cs_insn& insn, std::
             if (has_lock && op0().type == X86_OP_MEM && sz == 4 && id == X86_INS_SUB) {
                 out << "    { uint32_t _a = " << mem_addr(x86, op0().mem)
                     << "; uint32_t _v = " << read_op(x86, op1(), 4)
-                    << "; uint32_t _o = __atomic_fetch_sub((uint32_t*)(_m + _a), _v, __ATOMIC_SEQ_CST); "
+                    << "; uint32_t _o = atomic_sub32(_a, _v); "
                     << "(void)alu_sub32(ctx, _o, _v, 0); }\n";
             } else {
                 out << "    { " << utype(sz) << " _r = alu_sub" << sz_suffix(sz) << "(ctx, "
@@ -602,7 +611,7 @@ bool Lifter::lift_instruction(const FunctionInfo& fn, const cs_insn& insn, std::
             int sz = op0().size;
             if (has_lock && op0().type == X86_OP_MEM && sz == 4) {
                 out << "    { uint32_t _a = " << mem_addr(x86, op0().mem)
-                    << "; uint32_t _o = __atomic_fetch_add((uint32_t*)(_m + _a), 1u, __ATOMIC_SEQ_CST); "
+                    << "; uint32_t _o = atomic_add32(_a, 1u); "
                     << "(void)alu_inc32(ctx, _o); }\n";
             } else {
                 out << "    { " << utype(sz) << " _r = alu_inc" << sz_suffix(sz) << "(ctx, "
@@ -614,7 +623,7 @@ bool Lifter::lift_instruction(const FunctionInfo& fn, const cs_insn& insn, std::
             int sz = op0().size;
             if (has_lock && op0().type == X86_OP_MEM && sz == 4) {
                 out << "    { uint32_t _a = " << mem_addr(x86, op0().mem)
-                    << "; uint32_t _o = __atomic_fetch_sub((uint32_t*)(_m + _a), 1u, __ATOMIC_SEQ_CST); "
+                    << "; uint32_t _o = atomic_sub32(_a, 1u); "
                     << "(void)alu_dec32(ctx, _o); }\n";
             } else {
                 out << "    { " << utype(sz) << " _r = alu_dec" << sz_suffix(sz) << "(ctx, "
@@ -639,10 +648,10 @@ bool Lifter::lift_instruction(const FunctionInfo& fn, const cs_insn& insn, std::
             int sz = op0().size;
             const char* op_sym = (id == X86_INS_AND) ? "&" : (id == X86_INS_OR ? "|" : "^");
             if (has_lock && op0().type == X86_OP_MEM && sz == 4) {
-                const char* fn_nm = (id == X86_INS_AND) ? "__atomic_and_fetch" : (id == X86_INS_OR ? "__atomic_or_fetch" : "__atomic_xor_fetch");
+                const char* fn_nm = (id == X86_INS_AND) ? "atomic_and32" : (id == X86_INS_OR ? "atomic_or32" : "atomic_xor32");
                 out << "    { uint32_t _a = " << mem_addr(x86, op0().mem)
-                    << "; uint32_t _r = " << fn_nm << "((uint32_t*)(_m + _a), " << read_op(x86, op1(), 4)
-                    << ", __ATOMIC_SEQ_CST); flags_logic32(ctx, _r); }\n";
+                    << "; uint32_t _r = " << fn_nm << "(_a, " << read_op(x86, op1(), 4)
+                    << "); flags_logic32(ctx, _r); }\n";
             } else {
                 out << "    { " << utype(sz) << " _r = (" << utype(sz) << ")((" << read_op(x86, op0(), sz)
                     << ") " << op_sym << " (" << read_op(x86, op1(), sz) << ")); flags_logic" << sz_suffix(sz)
@@ -767,13 +776,13 @@ bool Lifter::lift_instruction(const FunctionInfo& fn, const cs_insn& insn, std::
             int sz = op0().size;
             if (sz == 1) {
                 out << "    { int16_t _n = (int16_t)REG_16(ctx->eax); int8_t _d = (int8_t)" << read_op(x86, op0(), 1)
-                    << "; if (_d) { SET_LO8(ctx->eax, (uint8_t)(_n / _d)); SET_HI8(ctx->eax, (uint8_t)(_n % _d)); } }\n";
+                    << "; if (_d && !(_n == INT16_MIN && _d == -1)) { SET_LO8(ctx->eax, (uint8_t)(_n / _d)); SET_HI8(ctx->eax, (uint8_t)(_n % _d)); } }\n";
             } else if (sz == 2) {
                 out << "    { int32_t _n = (int32_t)(((uint32_t)REG_16(ctx->edx)<<16)|REG_16(ctx->eax)); int16_t _d = (int16_t)" << read_op(x86, op0(), 2)
-                    << "; if (_d) { SET_16(ctx->eax, (uint16_t)(_n / _d)); SET_16(ctx->edx, (uint16_t)(_n % _d)); } }\n";
+                    << "; if (_d && !(_n == INT32_MIN && _d == -1)) { SET_16(ctx->eax, (uint16_t)(_n / _d)); SET_16(ctx->edx, (uint16_t)(_n % _d)); } }\n";
             } else {
                 out << "    { int64_t _n = (int64_t)(((uint64_t)ctx->edx<<32)|ctx->eax); int32_t _d = (int32_t)" << read_op(x86, op0(), 4)
-                    << "; if (_d) { ctx->eax = (uint32_t)(_n / _d); ctx->edx = (uint32_t)(_n % _d); } }\n";
+                    << "; if (_d && !(_n == INT64_MIN && _d == -1)) { ctx->eax = (uint32_t)(_n / _d); ctx->edx = (uint32_t)(_n % _d); } }\n";
             }
             return true;
         }
@@ -796,30 +805,21 @@ bool Lifter::lift_instruction(const FunctionInfo& fn, const cs_insn& insn, std::
         case X86_INS_RCL:
         case X86_INS_RCR: {
             int sz = op0().size;
-            const char* fn_nm = (id == X86_INS_RCL) ? "alu_rcl32" : "alu_rcr32";
+            const char* fn_nm = (id == X86_INS_RCL) ? "alu_rcl" : "alu_rcr";
             std::string cnt = (x86.op_count >= 2) ? read_op(x86, op1(), 1) : "1u";
-            if (sz == 4) {
-                out << "    { uint32_t _r = " << fn_nm << "(ctx, " << read_op(x86, op0(), 4)
-                    << ", (uint8_t)(" << cnt << ")); " << write_op(x86, op0(), "_r", 4) << "; }\n";
-            } else {
-                // 8/16-bit rotate through carry
-                int bits = sz * 8;
-                out << "    { uint32_t _w = ((uint32_t)ctx->cf << " << bits << ") | (uint32_t)" << read_op(x86, op0(), sz)
-                    << "; uint8_t _c = (uint8_t)(((" << cnt << ") & 31u) % " << (bits + 1) << "u); "
-                    << "if (_c) { _w = " << (id == X86_INS_RCL
-                        ? "((_w << _c) | (_w >> (" + std::to_string(bits + 1) + "u - _c)))"
-                        : "((_w >> _c) | (_w << (" + std::to_string(bits + 1) + "u - _c)))")
-                    << " & " << hex32((1u << (bits + 1)) - 1u) << "; ctx->cf = (_w >> " << bits << ") & 1u; "
-                    << write_op(x86, op0(), "_w", sz) << "; } }\n";
-            }
+            out << "    { " << utype(sz) << " _r = " << fn_nm << sz_suffix(sz) << "(ctx, "
+                << read_op(x86, op0(), sz) << ", (uint8_t)(" << cnt << ")); "
+                << write_op(x86, op0(), "_r", sz) << "; }\n";
             return true;
         }
         case X86_INS_SHLD:
         case X86_INS_SHRD: {
-            const char* fn_nm = (id == X86_INS_SHLD) ? "alu_shld32" : "alu_shrd32";
-            out << "    { uint32_t _r = " << fn_nm << "(ctx, " << read_op(x86, op0(), 4) << ", "
-                << read_op(x86, op1(), 4) << ", (uint8_t)(" << read_op(x86, op2(), 1) << ")); "
-                << write_op(x86, op0(), "_r", 4) << "; }\n";
+            int sz = (op0().size == 2) ? 2 : 4;
+            const char* fn_nm = (id == X86_INS_SHLD) ? "alu_shld" : "alu_shrd";
+            out << "    { " << utype(sz) << " _r = " << fn_nm << sz_suffix(sz) << "(ctx, "
+                << read_op(x86, op0(), sz) << ", " << read_op(x86, op1(), sz)
+                << ", (uint8_t)(" << read_op(x86, op2(), 1) << ")); "
+                << write_op(x86, op0(), "_r", sz) << "; }\n";
             return true;
         }
 
@@ -854,16 +854,20 @@ bool Lifter::lift_instruction(const FunctionInfo& fn, const cs_insn& insn, std::
             }
             return true;
         }
-        case X86_INS_BSF:
-            out << "    { uint32_t _v = " << read_op(x86, op1(), 4)
-                << "; if (_v == 0) { ctx->zf = 1; } else { ctx->zf = 0; "
-                << write_op(x86, op0(), "(uint32_t)__builtin_ctz(_v)", 4) << "; } }\n";
+        case X86_INS_BSF: {
+            int sz = (op0().size == 2) ? 2 : 4;
+            out << "    { uint32_t _v = (uint32_t)(" << read_op(x86, op1(), sz)
+                << "); if (_v == 0) { ctx->zf = 1; } else { ctx->zf = 0; "
+                << write_op(x86, op0(), "(uint32_t)__builtin_ctz(_v)", sz) << "; } }\n";
             return true;
-        case X86_INS_BSR:
-            out << "    { uint32_t _v = " << read_op(x86, op1(), 4)
-                << "; if (_v == 0) { ctx->zf = 1; } else { ctx->zf = 0; "
-                << write_op(x86, op0(), "(uint32_t)(31 - __builtin_clz(_v))", 4) << "; } }\n";
+        }
+        case X86_INS_BSR: {
+            int sz = (op0().size == 2) ? 2 : 4;
+            out << "    { uint32_t _v = (uint32_t)(" << read_op(x86, op1(), sz)
+                << "); if (_v == 0) { ctx->zf = 1; } else { ctx->zf = 0; "
+                << write_op(x86, op0(), "(uint32_t)(31 - __builtin_clz(_v))", sz) << "; } }\n";
             return true;
+        }
 
         // ---- String Operations ----
         case X86_INS_MOVSB: case X86_INS_MOVSW: case X86_INS_MOVSD: {
@@ -872,8 +876,12 @@ bool Lifter::lift_instruction(const FunctionInfo& fn, const cs_insn& insn, std::
             int sz = (id == X86_INS_MOVSB) ? 1 : (id == X86_INS_MOVSW ? 2 : 4);
             std::string step = "int32_t _d = ctx->df ? -" + std::to_string(sz) + " : " + std::to_string(sz) + ";";
             if (has_rep) {
-                out << "    { " << step << " while (ctx->ecx) { mem_w" << sz_suffix(sz) << "(ctx->edi, mem_r"
-                    << sz_suffix(sz) << "(ctx->esi)); ctx->esi += (uint32_t)_d; ctx->edi += (uint32_t)_d; ctx->ecx--; } }\n";
+                out << "    { uint32_t _cnt = ctx->ecx; if (_cnt) { uint64_t _nb = (uint64_t)_cnt * " << sz << "ULL; "
+                    << "if (!ctx->df && _nb <= 0xFFFFFFFFULL && ctx->esi <= 0xFFFFFFFFu - (uint32_t)_nb && ctx->edi <= 0xFFFFFFFFu - (uint32_t)_nb && "
+                    << "(ctx->edi <= ctx->esi || (ctx->edi - ctx->esi) >= (uint32_t)_nb)) { "
+                    << "memmove(_m + ctx->edi, _m + ctx->esi, (size_t)_nb); ctx->esi += (uint32_t)_nb; ctx->edi += (uint32_t)_nb; ctx->ecx = 0; "
+                    << "} else { " << step << " while (ctx->ecx) { mem_w" << sz_suffix(sz) << "(ctx->edi, mem_r"
+                    << sz_suffix(sz) << "(ctx->esi)); ctx->esi += (uint32_t)_d; ctx->edi += (uint32_t)_d; ctx->ecx--; } } } }\n";
             } else {
                 out << "    { " << step << " mem_w" << sz_suffix(sz) << "(ctx->edi, mem_r"
                     << sz_suffix(sz) << "(ctx->esi)); ctx->esi += (uint32_t)_d; ctx->edi += (uint32_t)_d; }\n";
@@ -884,7 +892,17 @@ bool Lifter::lift_instruction(const FunctionInfo& fn, const cs_insn& insn, std::
             int sz = (id == X86_INS_STOSB) ? 1 : (id == X86_INS_STOSW ? 2 : 4);
             std::string src = (sz == 1) ? "REG_LO8(ctx->eax)" : (sz == 2 ? "REG_16(ctx->eax)" : "ctx->eax");
             std::string step = "int32_t _d = ctx->df ? -" + std::to_string(sz) + " : " + std::to_string(sz) + ";";
-            if (has_rep) {
+            if (has_rep && sz == 1) {
+                out << "    { uint32_t _cnt = ctx->ecx; if (_cnt) { "
+                    << "if (!ctx->df && ctx->edi <= 0xFFFFFFFFu - _cnt) { "
+                    << "memset(_m + ctx->edi, REG_LO8(ctx->eax), _cnt); ctx->edi += _cnt; ctx->ecx = 0; "
+                    << "} else { " << step << " while (ctx->ecx) { mem_w8(ctx->edi, REG_LO8(ctx->eax)); ctx->edi += (uint32_t)_d; ctx->ecx--; } } } }\n";
+            } else if (has_rep && sz == 4) {
+                out << "    { uint32_t _cnt = ctx->ecx; if (_cnt) { uint64_t _nb = (uint64_t)_cnt * 4ULL; "
+                    << "if (!ctx->df && ctx->eax == 0u && _nb <= 0xFFFFFFFFULL && ctx->edi <= 0xFFFFFFFFu - (uint32_t)_nb) { "
+                    << "memset(_m + ctx->edi, 0, (size_t)_nb); ctx->edi += (uint32_t)_nb; ctx->ecx = 0; "
+                    << "} else { " << step << " while (ctx->ecx) { mem_w32(ctx->edi, ctx->eax); ctx->edi += (uint32_t)_d; ctx->ecx--; } } } }\n";
+            } else if (has_rep) {
                 out << "    { " << step << " while (ctx->ecx) { mem_w" << sz_suffix(sz) << "(ctx->edi, " << src
                     << "); ctx->edi += (uint32_t)_d; ctx->ecx--; } }\n";
             } else {

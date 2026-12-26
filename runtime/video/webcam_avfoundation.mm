@@ -349,7 +349,9 @@ struct LiveCaptureState {
 
 }  // namespace bp::video
 
-@interface BPWebcamDelegate : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+@interface BPWebcamDelegate : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate> {
+    std::vector<uint8_t> _scratch;
+}
 @property (nonatomic, assign) bp::video::LiveCaptureState* state;
 @end
 
@@ -361,10 +363,19 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     (void)output;
     (void)connection;
     bp::video::LiveCaptureState* st = self.state;
-    if (!st || !st->active.load(std::memory_order_relaxed)) return;
+    if (!st || !st->active.load(std::memory_order_acquire)) return;
 
     CVImageBufferRef img = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!img) return;
+    if (CVPixelBufferIsPlanar(img) || CVPixelBufferGetPixelFormatType(img) != kCVPixelFormatType_32BGRA) return;
+
+    int dst_w = 0, dst_h = 0;
+    {
+        std::lock_guard<std::mutex> lk(st->mtx);
+        dst_w = st->width;
+        dst_h = st->height;
+    }
+    if (dst_w <= 0 || dst_h <= 0) return;
 
     CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
     const uint8_t* src_base = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(img));
@@ -372,14 +383,12 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     const size_t src_h = CVPixelBufferGetHeight(img);
     const size_t src_bpr = CVPixelBufferGetBytesPerRow(img);
 
+    bool ok = false;
     if (src_base && src_w > 0 && src_h > 0) {
-        std::lock_guard<std::mutex> lk(st->mtx);
-        const int dst_w = st->width;
-        const int dst_h = st->height;
         const size_t dst_stride = static_cast<size_t>(((dst_w * 3) + 3) & ~3);
         const size_t needed = dst_stride * static_cast<size_t>(dst_h);
-        if (st->bgr24_bottom_up.size() != needed) {
-            st->bgr24_bottom_up.assign(needed, 0);
+        if (_scratch.size() != needed) {
+            _scratch.assign(needed, 0);
         }
 
         // Aspect-ratio-preserving center crop from source (e.g. 16:9 -> 4:3)
@@ -399,7 +408,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         const double step_x = crop_w / static_cast<double>(dst_w);
         const double step_y = crop_h / static_cast<double>(dst_h);
 
-        // Convert top-down 32BGRA -> bottom-up 24BGR with 2x2 area supersampling for clean downscaling
+        // Convert top-down 32BGRA -> bottom-up 24BGR with 2x2 area supersampling OUTSIDE st->mtx
         for (int dy = 0; dy < dst_h; ++dy) {
             double sy0 = crop_y + (static_cast<double>(dy) + 0.25) * step_y;
             double sy1 = crop_y + (static_cast<double>(dy) + 0.75) * step_y;
@@ -408,8 +417,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             const uint8_t* row0 = src_base + y0 * src_bpr;
             const uint8_t* row1 = src_base + y1 * src_bpr;
 
-            // Bottom-up DIB row order: top image row (dy=0) goes to buffer row (dst_h - 1)
-            uint8_t* dst_row = st->bgr24_bottom_up.data() + static_cast<size_t>(dst_h - 1 - dy) * dst_stride;
+            uint8_t* dst_row = _scratch.data() + static_cast<size_t>(dst_h - 1 - dy) * dst_stride;
 
             for (int dx = 0; dx < dst_w; ++dx) {
                 double sx0 = crop_x + (static_cast<double>(dx) + 0.25) * step_x;
@@ -427,10 +435,16 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                 dst_row[dx * 3 + 2] = static_cast<uint8_t>((p00[2] + p10[2] + p01[2] + p11[2] + 2) >> 2); // R
             }
         }
-        st->produced_seq++;
+        ok = true;
     }
 
     CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+
+    if (ok) {
+        std::lock_guard<std::mutex> lk(st->mtx);
+        st->bgr24_bottom_up.swap(_scratch);
+        st->produced_seq++;
+    }
 }
 
 @end
@@ -482,18 +496,21 @@ struct AVWebcamSession : public std::enable_shared_from_this<AVWebcamSession> {
 
             AVCaptureSession* s = [[AVCaptureSession alloc] init];
             [s beginConfiguration];
-            if ([s canSetSessionPreset:AVCaptureSessionPreset640x480]) {
-                s.sessionPreset = AVCaptureSessionPreset640x480;
-            } else if ([s canSetSessionPreset:AVCaptureSessionPresetMedium]) {
-                s.sessionPreset = AVCaptureSessionPresetMedium;
-            }
 
+            // Add input BEFORE choosing sessionPreset so Continuity Camera / 1080p-only USB / OBS
+            // virtual cameras don't get rejected by AVCaptureSessionPreset640x480!
             if (![s canAddInput:input]) {
                 [s commitConfiguration];
                 std::fprintf(stderr, "[WEBCAM] Cannot add camera input to AVCaptureSession\n");
                 return;
             }
             [s addInput:input];
+
+            if ([s canSetSessionPreset:AVCaptureSessionPreset640x480]) {
+                s.sessionPreset = AVCaptureSessionPreset640x480;
+            } else if ([s canSetSessionPreset:AVCaptureSessionPresetMedium]) {
+                s.sessionPreset = AVCaptureSessionPresetMedium;
+            }
 
             AVCaptureVideoDataOutput* out = [[AVCaptureVideoDataOutput alloc] init];
             out.alwaysDiscardsLateVideoFrames = YES;
@@ -565,14 +582,12 @@ struct AVWebcamSession : public std::enable_shared_from_this<AVWebcamSession> {
     void stop() {
         capture.active.store(false, std::memory_order_release);
         dispatch_queue_t q_to_drain = nullptr;
+        BPWebcamDelegate* old_delegate = nil;
         {
             std::lock_guard<std::mutex> lk(session_mtx);
             if (video_output) {
                 [video_output setSampleBufferDelegate:nil queue:nil];
                 video_output = nil;
-            }
-            if (delegate) {
-                delegate.state = nullptr;
             }
             if (session) {
                 @autoreleasepool {
@@ -581,15 +596,20 @@ struct AVWebcamSession : public std::enable_shared_from_this<AVWebcamSession> {
                         std::fprintf(stderr, "[WEBCAM] Stopped AVFoundation capture\n");
                     }
                     session = nil;
-                    delegate = nil;
                 }
             }
+            old_delegate = delegate;
+            delegate = nil;
             q_to_drain = queue;
         }
-        // Drain any in-flight captureOutput:didOutputSampleBuffer: blocks before returning
-        // so `capture` can never be destroyed while a GCD callback is executing.
+        // Drain any in-flight captureOutput:didOutputSampleBuffer: blocks BEFORE clearing
+        // delegate.state so the GCD thread never races on delegate.state or capture!
         if (q_to_drain) {
             dispatch_sync(q_to_drain, ^{});
+        }
+        if (old_delegate) {
+            old_delegate.state = nullptr;
+            old_delegate = nil;
         }
     }
 };
@@ -668,7 +688,6 @@ uint32_t g_vt_media_control = 0;
 uint32_t g_vt_media_event_ex = 0;
 uint32_t g_vt_capture_builder = 0;
 uint32_t g_vt_media_sample = 0;
-bool g_vtables_ready = false;
 
 std::shared_ptr<ComObj> find_com(uint32_t va) {
     std::lock_guard<std::mutex> lk(g_com_mtx);
@@ -776,18 +795,32 @@ void com_qi_simple(X86Context* c) {
     ret_stdcall(c, 3, kE_NOINTERFACE);
 }
 
+std::once_flag g_vtables_once;
+
 void init_vtables() {
-    if (g_vtables_ready) return;
-    g_vtables_ready = true;
+    std::call_once(g_vtables_once, []() {
     auto& d = Dispatch::instance();
 
     uint32_t th_addref = d.register_com_thunk("DS::AddRef", com_addref);
     uint32_t th_release = d.register_com_thunk("DS::Release", com_release);
     uint32_t th_qi = d.register_com_thunk("DS::QI", com_qi_simple);
-    uint32_t th_stub_ok = d.register_com_thunk("DS::StubOK", [](X86Context* c) { ret_stdcall(c, 1, kS_OK); });
+    uint32_t th_ok[8] = {};
+    uint32_t th_notimpl[8] = {};
+    for (uint32_t na = 1; na <= 7; ++na) {
+        th_ok[na] = d.register_com_thunk("DS::StubOK_" + std::to_string(na), [na](X86Context* c) { ret_stdcall(c, na, kS_OK); });
+        th_notimpl[na] = d.register_com_thunk("DS::NotImpl_" + std::to_string(na), [na](X86Context* c) { ret_stdcall(c, na, 0x80004001u); });
+    }
+    auto set_arities = [&](uint32_t vt, std::initializer_list<uint32_t> arities, bool ok_default = false) {
+        uint32_t idx = 0;
+        for (uint32_t na : arities) {
+            mem_w32(vt + idx * 4u, ok_default ? th_ok[na] : th_notimpl[na]);
+            ++idx;
+        }
+    };
 
     // ---- ICreateDevEnum ----
-    g_vt_create_dev_enum = create_vtable(4, th_stub_ok);
+    g_vt_create_dev_enum = create_vtable(4, th_ok[1]);
+    set_arities(g_vt_create_dev_enum, {3, 1, 1, 4}, true);
     mem_w32(g_vt_create_dev_enum + 0x00, th_qi);
     mem_w32(g_vt_create_dev_enum + 0x04, th_addref);
     mem_w32(g_vt_create_dev_enum + 0x08, th_release);
@@ -823,7 +856,8 @@ void init_vtables() {
     }));
 
     // ---- IEnumMoniker ----
-    g_vt_enum_moniker = create_vtable(7, th_stub_ok);
+    g_vt_enum_moniker = create_vtable(7, th_ok[1]);
+    set_arities(g_vt_enum_moniker, {3, 1, 1, 4, 2, 1, 2}, false);
     mem_w32(g_vt_enum_moniker + 0x00, th_qi);
     mem_w32(g_vt_enum_moniker + 0x04, th_addref);
     mem_w32(g_vt_enum_moniker + 0x08, th_release);
@@ -862,8 +896,9 @@ void init_vtables() {
         ret_stdcall(c, 1, kS_OK);
     }));
 
-    // ---- IMoniker ----
-    g_vt_moniker = create_vtable(23, th_stub_ok);
+    // ---- IMoniker (IPersistStream + IMoniker = 23 slots) ----
+    g_vt_moniker = create_vtable(23, th_notimpl[2]);
+    set_arities(g_vt_moniker, {3, 1, 1, 2, 1, 2, 3, 2, 5, 5, 5, 4, 2, 3, 3, 2, 2, 3, 2, 4, 4, 2, 2}, false);
     mem_w32(g_vt_moniker + 0x00, th_qi);
     mem_w32(g_vt_moniker + 0x04, th_addref);
     mem_w32(g_vt_moniker + 0x08, th_release);
@@ -900,7 +935,8 @@ void init_vtables() {
     }));
 
     // ---- IPropertyBag ----
-    g_vt_prop_bag = create_vtable(5, th_stub_ok);
+    g_vt_prop_bag = create_vtable(5, th_ok[1]);
+    set_arities(g_vt_prop_bag, {3, 1, 1, 4, 3}, false);
     mem_w32(g_vt_prop_bag + 0x00, th_qi);
     mem_w32(g_vt_prop_bag + 0x04, th_addref);
     mem_w32(g_vt_prop_bag + 0x08, th_release);
@@ -960,14 +996,16 @@ void init_vtables() {
         ret_stdcall(c, 4, kS_OK);
     }));
 
-    // ---- IBaseFilter (Video Capture Source) ----
-    g_vt_source_filter = create_vtable(16, th_stub_ok);
+    // ---- IBaseFilter (Video Capture Source: IPersist + IMediaFilter + IBaseFilter = 14 slots) ----
+    g_vt_source_filter = create_vtable(16, th_ok[1]);
+    set_arities(g_vt_source_filter, {3, 1, 1, 2, 1, 1, 3, 3, 2, 2, 2, 3, 2, 3, 2, 1}, true);
     mem_w32(g_vt_source_filter + 0x00, th_qi);
     mem_w32(g_vt_source_filter + 0x04, th_addref);
     mem_w32(g_vt_source_filter + 0x08, th_release);
 
     // ---- IAMStreamConfig ----
-    g_vt_stream_config = create_vtable(7, th_stub_ok);
+    g_vt_stream_config = create_vtable(7, th_ok[1]);
+    set_arities(g_vt_stream_config, {3, 1, 1, 2, 2, 3, 4}, true);
     mem_w32(g_vt_stream_config + 0x00, th_qi);
     mem_w32(g_vt_stream_config + 0x04, th_addref);
     mem_w32(g_vt_stream_config + 0x08, th_release);
@@ -1027,8 +1065,9 @@ void init_vtables() {
         ret_stdcall(c, 4, kS_OK);
     }));
 
-    // ---- IMediaSample ----
-    g_vt_media_sample = create_vtable(21, th_stub_ok);
+    // ---- IMediaSample (21 slots: slot 11/0x2C = GetActualDataLength(1), slot 12/0x30 = SetActualDataLength(2)) ----
+    g_vt_media_sample = create_vtable(21, th_ok[1]);
+    set_arities(g_vt_media_sample, {3, 1, 1, 2, 1, 3, 3, 1, 2, 1, 2, 1, 2, 2, 2, 1, 2, 3, 3, 1, 2}, true);
     mem_w32(g_vt_media_sample + 0x00, th_qi);
     mem_w32(g_vt_media_sample + 0x04, th_addref);
     mem_w32(g_vt_media_sample + 0x08, th_release);
@@ -1050,15 +1089,16 @@ void init_vtables() {
         uint32_t sz = gs ? gs->sample_buf_size : 0u;
         ret_stdcall(c, 1, sz);
     }));
-    mem_w32(g_vt_media_sample + 0x30, d.register_com_thunk("IMediaSample::GetActualDataLength", [](X86Context* c) {
+    mem_w32(g_vt_media_sample + 0x2C, d.register_com_thunk("IMediaSample::GetActualDataLength", [](X86Context* c) {
         auto obj = find_com(stack_arg(c, 0));
         auto gs = obj ? obj->weak_graph_state.lock() : nullptr;
         uint32_t sz = gs ? gs->sample_buf_size : 0u;
         ret_stdcall(c, 1, sz);
     }));
 
-    // ---- IGraphBuilder ----
-    g_vt_graph_builder = create_vtable(20, th_stub_ok);
+    // ---- IGraphBuilder (IFilterGraph + IGraphBuilder = 16 slots) ----
+    g_vt_graph_builder = create_vtable(20, th_ok[1]);
+    set_arities(g_vt_graph_builder, {3, 1, 1, 3, 2, 2, 3, 4, 2, 2, 1, 2, 3, 2, 3, 2, 2, 1, 1, 1}, true);
     mem_w32(g_vt_graph_builder + 0x00, d.register_com_thunk("IGraphBuilder::QI", [](X86Context* c) {
         uint32_t self = stack_arg(c, 0);
         uint32_t riid = stack_arg(c, 1);
@@ -1114,8 +1154,9 @@ void init_vtables() {
         ret_stdcall(c, 3, kS_OK);
     }));
 
-    // ---- IMediaControl ----
-    g_vt_media_control = create_vtable(16, th_stub_ok);
+    // ---- IMediaControl (IDispatch + IMediaControl = 16 slots) ----
+    g_vt_media_control = create_vtable(16, th_ok[1]);
+    set_arities(g_vt_media_control, {3, 1, 1, 2, 4, 6, 7, 1, 1, 1, 3, 2, 3, 2, 2, 1}, true);
     mem_w32(g_vt_media_control + 0x00, th_qi);
     mem_w32(g_vt_media_control + 0x04, th_addref);
     mem_w32(g_vt_media_control + 0x08, th_release);
@@ -1124,22 +1165,31 @@ void init_vtables() {
         if (!obj || !obj->graph_state) { ret_stdcall(c, 1, kE_FAIL); return; }
         auto& gs = *obj->graph_state;
         std::shared_ptr<AVWebcamSession> sess;
+        std::shared_ptr<AVWebcamSession> old_sess;
         {
             std::lock_guard<std::mutex> dlk(gs.delivery_mtx);
+            std::string want_uid = gs.src_filter ? gs.src_filter->camera.unique_id : "";
+            int want_w = gs.src_filter ? gs.src_filter->width : kDefaultCaptureWidth;
+            int want_h = gs.src_filter ? gs.src_filter->height : kDefaultCaptureHeight;
+            if (gs.av_session && gs.av_session->device_uid != want_uid) {
+                old_sess = std::move(gs.av_session);
+            }
             if (!gs.av_session) {
                 gs.av_session = std::make_shared<AVWebcamSession>();
-                if (gs.src_filter) {
-                    gs.av_session->device_uid = gs.src_filter->camera.unique_id;
-                    gs.av_session->friendly_name = gs.src_filter->camera.friendly_name;
-                    gs.av_session->capture.width = gs.src_filter->width;
-                    gs.av_session->capture.height = gs.src_filter->height;
-                }
+                gs.av_session->device_uid = want_uid;
+                if (gs.src_filter) gs.av_session->friendly_name = gs.src_filter->camera.friendly_name;
                 std::lock_guard<std::mutex> lk(g_com_mtx);
                 g_active_sessions.push_back(gs.av_session);
+            }
+            {
+                std::lock_guard<std::mutex> clk(gs.av_session->capture.mtx);
+                gs.av_session->capture.width = want_w;
+                gs.av_session->capture.height = want_h;
             }
             gs.running = true;
             sess = gs.av_session;
         }
+        if (old_sess) old_sess->stop();
         if (sess) sess->start();
         ret_stdcall(c, 1, kS_OK);
     }));
@@ -1173,8 +1223,9 @@ void init_vtables() {
     }));
     mem_w32(g_vt_media_control + 0x3C, d.register_com_thunk("IMediaControl::StopWhenReady", stop_handler));
 
-    // ---- IMediaEventEx ----
-    g_vt_media_event_ex = create_vtable(16, th_stub_ok);
+    // ---- IMediaEventEx (IDispatch + IMediaEvent + IMediaEventEx = 16 slots) ----
+    g_vt_media_event_ex = create_vtable(16, th_ok[1]);
+    set_arities(g_vt_media_event_ex, {3, 1, 1, 2, 4, 6, 7, 2, 5, 3, 2, 2, 4, 4, 2, 2}, true);
     mem_w32(g_vt_media_event_ex + 0x00, th_qi);
     mem_w32(g_vt_media_event_ex + 0x04, th_addref);
     mem_w32(g_vt_media_event_ex + 0x08, th_release);
@@ -1217,8 +1268,9 @@ void init_vtables() {
         ret_stdcall(c, 4, kS_OK);
     }));
 
-    // ---- ICaptureGraphBuilder2 ----
-    g_vt_capture_builder = create_vtable(12, th_stub_ok);
+    // ---- ICaptureGraphBuilder2 (12 slots) ----
+    g_vt_capture_builder = create_vtable(12, th_ok[1]);
+    set_arities(g_vt_capture_builder, {3, 1, 1, 2, 2, 5, 6, 6, 7, 5, 5, 5}, true);
     mem_w32(g_vt_capture_builder + 0x00, th_qi);
     mem_w32(g_vt_capture_builder + 0x04, th_addref);
     mem_w32(g_vt_capture_builder + 0x08, th_release);
@@ -1273,26 +1325,31 @@ void init_vtables() {
             return;
         }
         auto& gs = *obj->graph_state;
-        gs.renderer_ibase_va = prenderer;
+        int w = kDefaultCaptureWidth;
+        int h = kDefaultCaptureHeight;
+        {
+            std::lock_guard<std::mutex> dlk(gs.delivery_mtx);
+            gs.renderer_ibase_va = prenderer;
 
-        auto src = find_com(psource);
-        if (src && src->src_state) {
-            gs.src_filter = src->src_state;
-            gs.src_filter_va = psource;
-        }
-        int w = gs.src_filter ? gs.src_filter->width : kDefaultCaptureWidth;
-        int h = gs.src_filter ? gs.src_filter->height : kDefaultCaptureHeight;
+            auto src = find_com(psource);
+            if (src && src->src_state) {
+                gs.src_filter = src->src_state;
+                gs.src_filter_va = psource;
+            }
+            w = gs.src_filter ? gs.src_filter->width : kDefaultCaptureWidth;
+            h = gs.src_filter ? gs.src_filter->height : kDefaultCaptureHeight;
 
-        // Allocate guest IMediaSample + pixel staging buffer for BGR24 delivery
-        uint32_t stride = static_cast<uint32_t>(((w * 3) + 3) & ~3);
-        uint32_t buf_sz = stride * static_cast<uint32_t>(h);
-        if (gs.sample_buf_va) GuestMemory::instance().heap_free(gs.sample_buf_va);
-        gs.sample_buf_va = GuestMemory::instance().heap_alloc(buf_sz, true);
-        gs.sample_buf_size = buf_sz;
-        if (!gs.media_sample_va) {
-            std::shared_ptr<ComObj> sample;
-            gs.media_sample_va = alloc_com_obj(ComKind::MediaSample, g_vt_media_sample, &sample);
-            sample->weak_graph_state = obj->graph_state;
+            // Allocate guest IMediaSample + pixel staging buffer for BGR24 delivery under delivery_mtx
+            uint32_t stride = static_cast<uint32_t>(((w * 3) + 3) & ~3);
+            uint32_t buf_sz = stride * static_cast<uint32_t>(h);
+            if (gs.sample_buf_va) GuestMemory::instance().heap_free(gs.sample_buf_va);
+            gs.sample_buf_va = GuestMemory::instance().heap_alloc(buf_sz, true);
+            gs.sample_buf_size = buf_sz;
+            if (!gs.media_sample_va) {
+                std::shared_ptr<ComObj> sample;
+                gs.media_sample_va = alloc_com_obj(ComKind::MediaSample, g_vt_media_sample, &sample);
+                sample->weak_graph_state = obj->graph_state;
+            }
         }
 
         // Configure Burnout's internal CBaseVideoRenderer directly via CheckMediaType + SetMediaType
@@ -1313,6 +1370,7 @@ void init_vtables() {
         }
         ret_stdcall(c, 6, kS_OK);
     }));
+    });
 }
 
 }  // namespace

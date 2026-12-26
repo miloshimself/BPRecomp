@@ -162,10 +162,10 @@ bool Lifter::lift_fpu(const cs_insn& insn, std::ostringstream& out) {
             out << "    { double _x = fpu_pop(ctx); *fpu_reg(ctx, 0) = *fpu_reg(ctx, 0) * log2(_x); }\n";
             return true;
         case X86_INS_FYL2XP1:
-            out << "    { double _x = fpu_pop(ctx); *fpu_reg(ctx, 0) = *fpu_reg(ctx, 0) * log2(_x + 1.0); }\n";
+            out << "    { double _x = fpu_pop(ctx); *fpu_reg(ctx, 0) = *fpu_reg(ctx, 0) * (log1p(_x) * 1.44269504088896340736); }\n";
             return true;
         case X86_INS_FSCALE:
-            out << "    { double _s = *fpu_reg(ctx, 1); *fpu_reg(ctx, 0) = isnan(_s) ? _s : ldexp(*fpu_reg(ctx, 0), (int)trunc(_s)); }\n";
+            out << "    *fpu_reg(ctx, 0) = fpu_scale_helper(*fpu_reg(ctx, 0), *fpu_reg(ctx, 1));\n";
             return true;
         case X86_INS_FRNDINT:
             out << "    *fpu_reg(ctx, 0) = fpu_round_cw(ctx, *fpu_reg(ctx, 0));\n";
@@ -177,7 +177,7 @@ bool Lifter::lift_fpu(const cs_insn& insn, std::ostringstream& out) {
             out << "    *fpu_reg(ctx, 0) = fpu_prem_helper(ctx, *fpu_reg(ctx, 0), *fpu_reg(ctx, 1), true);\n";
             return true;
         case X86_INS_FXTRACT:
-            out << "    { int _e = 0; double _m = frexp(*fpu_reg(ctx, 0), &_e); *fpu_reg(ctx, 0) = (double)(_e - 1); fpu_push(ctx, _m * 2.0); }\n";
+            out << "    fpu_xtract_helper(ctx);\n";
             return true;
 
         // Comparisons
@@ -187,8 +187,11 @@ bool Lifter::lift_fpu(const cs_insn& insn, std::ostringstream& out) {
         case X86_INS_FXAM:
             out << "    { double _v = *fpu_reg(ctx, 0); ctx->fpu_sw &= (uint16_t)~0x4700u; "
                    "if (signbit(_v)) ctx->fpu_sw |= 0x0200u; "
-                   "if (isnan(_v)) ctx->fpu_sw |= 0x0100u; else if (isinf(_v)) ctx->fpu_sw |= 0x0500u; "
-                   "else if (_v == 0.0) ctx->fpu_sw |= 0x4000u; else ctx->fpu_sw |= 0x0400u; }\n";
+                   "switch (fpclassify(_v)) { case FP_NAN: ctx->fpu_sw |= 0x0100u; break; "
+                   "case FP_INFINITE: ctx->fpu_sw |= 0x0500u; break; "
+                   "case FP_ZERO: ctx->fpu_sw |= 0x4000u; break; "
+                   "case FP_SUBNORMAL: ctx->fpu_sw |= 0x4400u; break; "
+                   "default: ctx->fpu_sw |= 0x0400u; break; } }\n";
             return true;
         case X86_INS_FCOM:  case X86_INS_FCOMP:  case X86_INS_FCOMPP:
         case X86_INS_FUCOM: case X86_INS_FUCOMP: case X86_INS_FUCOMPP:
@@ -247,13 +250,13 @@ bool Lifter::lift_fpu(const cs_insn& insn, std::ostringstream& out) {
             return true;
         case X86_INS_FNSAVE:
             out << "    { uint32_t _a = " << mem_addr(x86, x86.operands[0].mem)
-                << "; mem_w32(_a, ctx->fpu_cw); mem_w32(_a+4, fpu_get_sw(ctx)); "
-                << "for (int _i=0;_i<8;++_i) mem_wf64(_a+28+_i*10, *fpu_reg(ctx,_i)); ctx->fpu_cw = 0x037Fu; ctx->fpu_sw = 0; ctx->fpu_top = 0; }\n";
+                << "; mem_w32(_a, ctx->fpu_cw); mem_w32(_a+4, fpu_get_sw(ctx)); mem_w32(_a+8, ctx->fpu_tw); "
+                << "for (int _i=0;_i<8;++_i) fpu_store_f80(_a+28+(uint32_t)(_i*10), *fpu_reg(ctx,_i)); ctx->fpu_cw = 0x037Fu; ctx->fpu_sw = 0; ctx->fpu_top = 0; ctx->fpu_tw = 0xFFFFu; }\n";
             return true;
         case X86_INS_FRSTOR:
             out << "    { uint32_t _a = " << mem_addr(x86, x86.operands[0].mem)
-                << "; ctx->fpu_cw = mem_r16(_a); ctx->fpu_sw = mem_r16(_a+4); ctx->fpu_top = (ctx->fpu_sw >> 11) & 7; "
-                << "for (int _i=0;_i<8;++_i) *fpu_reg(ctx,_i) = mem_rf64(_a+28+_i*10); }\n";
+                << "; ctx->fpu_cw = mem_r16(_a); ctx->fpu_sw = mem_r16(_a+4); ctx->fpu_tw = mem_r16(_a+8); ctx->fpu_top = (ctx->fpu_sw >> 11) & 7; "
+                << "for (int _i=0;_i<8;++_i) *fpu_reg(ctx,_i) = fpu_load_f80(_a+28+(uint32_t)(_i*10)); }\n";
             return true;
         case X86_INS_FFREE:
             return true;

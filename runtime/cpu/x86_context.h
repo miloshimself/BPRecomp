@@ -458,6 +458,46 @@ static inline uint32_t alu_ror32(X86Context* c, uint32_t v, uint8_t cnt) {
     c->cf = (r >> 31) & 1u; c->of = ((r >> 31) ^ (r >> 30)) & 1u;
     return r;
 }
+static inline uint8_t alu_rcl8(X86Context* c, uint8_t v, uint8_t cnt) {
+    cnt = (cnt & 31u) % 9u;
+    if (!cnt) return v;
+    uint32_t w = ((uint32_t)c->cf << 8) | (uint32_t)v;
+    w = ((w << cnt) | (w >> (9u - cnt))) & 0x1FFu;
+    c->cf = (uint8_t)((w >> 8) & 1u);
+    uint8_t r = (uint8_t)w;
+    c->of = ((r >> 7) & 1u) ^ c->cf;
+    return r;
+}
+static inline uint16_t alu_rcl16(X86Context* c, uint16_t v, uint8_t cnt) {
+    cnt = (cnt & 31u) % 17u;
+    if (!cnt) return v;
+    uint32_t w = ((uint32_t)c->cf << 16) | (uint32_t)v;
+    w = ((w << cnt) | (w >> (17u - cnt))) & 0x1FFFFu;
+    c->cf = (uint8_t)((w >> 16) & 1u);
+    uint16_t r = (uint16_t)w;
+    c->of = ((r >> 15) & 1u) ^ c->cf;
+    return r;
+}
+static inline uint8_t alu_rcr8(X86Context* c, uint8_t v, uint8_t cnt) {
+    cnt = (cnt & 31u) % 9u;
+    if (!cnt) return v;
+    uint32_t w = ((uint32_t)c->cf << 8) | (uint32_t)v;
+    w = ((w >> cnt) | (w << (9u - cnt))) & 0x1FFu;
+    c->cf = (uint8_t)((w >> 8) & 1u);
+    uint8_t r = (uint8_t)w;
+    c->of = ((r >> 7) ^ (r >> 6)) & 1u;
+    return r;
+}
+static inline uint16_t alu_rcr16(X86Context* c, uint16_t v, uint8_t cnt) {
+    cnt = (cnt & 31u) % 17u;
+    if (!cnt) return v;
+    uint32_t w = ((uint32_t)c->cf << 16) | (uint32_t)v;
+    w = ((w >> cnt) | (w << (17u - cnt))) & 0x1FFFFu;
+    c->cf = (uint8_t)((w >> 16) & 1u);
+    uint16_t r = (uint16_t)w;
+    c->of = ((r >> 15) ^ (r >> 14)) & 1u;
+    return r;
+}
 static inline uint32_t alu_rcl32(X86Context* c, uint32_t v, uint8_t cnt) {
     cnt = (cnt & 31u) % 33u;
     if (!cnt) return v;
@@ -478,12 +518,30 @@ static inline uint32_t alu_rcr32(X86Context* c, uint32_t v, uint8_t cnt) {
     c->of = ((r >> 31) ^ (r >> 30)) & 1u;
     return r;
 }
+static inline uint16_t alu_shld16(X86Context* c, uint16_t dst, uint16_t src, uint8_t cnt) {
+    cnt &= 31u; if (!cnt) return dst;
+    uint32_t combined = ((uint32_t)dst << 16) | (uint32_t)src;
+    uint16_t r = (cnt <= 16u) ? (uint16_t)((combined << cnt) >> 16) : (uint16_t)(src << (cnt - 16u));
+    c->cf = (cnt <= 16u) ? ((dst >> (16u - cnt)) & 1u) : ((src >> (32u - cnt)) & 1u);
+    c->of = ((r >> 15) ^ (dst >> 15)) & 1u;
+    c->af = 0; c->zf = (r == 0); c->sf = (r >> 15) & 1u; c->pf = bp_parity8((uint8_t)r);
+    return r;
+}
+static inline uint16_t alu_shrd16(X86Context* c, uint16_t dst, uint16_t src, uint8_t cnt) {
+    cnt &= 31u; if (!cnt) return dst;
+    uint32_t combined = ((uint32_t)src << 16) | (uint32_t)dst;
+    uint16_t r = (cnt <= 16u) ? (uint16_t)(combined >> cnt) : (uint16_t)(src >> (cnt - 16u));
+    c->cf = (cnt <= 16u) ? ((dst >> (cnt - 1u)) & 1u) : ((src >> (cnt - 17u)) & 1u);
+    c->of = ((r >> 15) ^ (dst >> 15)) & 1u;
+    c->af = 0; c->zf = (r == 0); c->sf = (r >> 15) & 1u; c->pf = bp_parity8((uint8_t)r);
+    return r;
+}
 static inline uint32_t alu_shld32(X86Context* c, uint32_t dst, uint32_t src, uint8_t cnt) {
     cnt &= 31u; if (!cnt) return dst;
     c->cf = (dst >> (32u - cnt)) & 1u;
     uint32_t r = (dst << cnt) | (src >> (32u - cnt));
     c->of = ((r >> 31) ^ (dst >> 31)) & 1u;
-    c->zf = (r == 0); c->sf = (r >> 31) & 1u; c->pf = bp_parity8((uint8_t)r);
+    c->af = 0; c->zf = (r == 0); c->sf = (r >> 31) & 1u; c->pf = bp_parity8((uint8_t)r);
     return r;
 }
 static inline uint32_t alu_shrd32(X86Context* c, uint32_t dst, uint32_t src, uint8_t cnt) {
@@ -491,8 +549,18 @@ static inline uint32_t alu_shrd32(X86Context* c, uint32_t dst, uint32_t src, uin
     c->cf = (dst >> (cnt - 1u)) & 1u;
     uint32_t r = (dst >> cnt) | (src << (32u - cnt));
     c->of = ((r >> 31) ^ (dst >> 31)) & 1u;
-    c->zf = (r == 0); c->sf = (r >> 31) & 1u; c->pf = bp_parity8((uint8_t)r);
+    c->af = 0; c->zf = (r == 0); c->sf = (r >> 31) & 1u; c->pf = bp_parity8((uint8_t)r);
     return r;
+}
+static inline void alu_rdtsc(X86Context* c) {
+#if defined(__aarch64__)
+    uint64_t t;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
+    c->eax = (uint32_t)t;
+    c->edx = (uint32_t)(t >> 32);
+#else
+    bp_rdtsc(c);
+#endif
 }
 
 // ---- x87 FPU helpers ----
@@ -660,16 +728,64 @@ static inline void fpu_store_f80(uint32_t addr, double v) {
 }
 
 static inline double fpu_prem_helper(X86Context* c, double a, double b, bool ieee) {
-    double res = ieee ? remainder(a, b) : fmod(a, b);
     c->fpu_sw &= (uint16_t)~0x4700u; // Clear C0, C1, C2, C3
+    if (ieee) {
+        int quo = 0;
+        double res = remquo(a, b, &quo);
+        if (isfinite(a) && isfinite(b) && b != 0.0) {
+            unsigned uq = (unsigned)(quo < 0 ? -quo : quo);
+            if (uq & 4u) c->fpu_sw |= 0x0100u; // C0 = Q2
+            if (uq & 2u) c->fpu_sw |= 0x4000u; // C3 = Q1
+            if (uq & 1u) c->fpu_sw |= 0x0200u; // C1 = Q0
+        }
+        return res;
+    }
+    double res = fmod(a, b);
     if (isfinite(a) && isfinite(b) && b != 0.0) {
-        double qd = ieee ? rint(a / b) : trunc(a / b);
-        uint64_t q = (uint64_t)fabs(fmod(qd, 8.0));
-        if (q & 4u) c->fpu_sw |= 0x0100u; // C0 = Q2
-        if (q & 2u) c->fpu_sw |= 0x4000u; // C3 = Q1
-        if (q & 1u) c->fpu_sw |= 0x0200u; // C1 = Q0
+        double qd = trunc(a / b);
+        if (isfinite(qd)) {
+            double qm = fabs(fmod(qd, 8.0));
+            unsigned uq = (isfinite(qm) && qm >= 0.0 && qm < 8.0) ? (unsigned)qm : 0u;
+            if (uq & 4u) c->fpu_sw |= 0x0100u; // C0 = Q2
+            if (uq & 2u) c->fpu_sw |= 0x4000u; // C3 = Q1
+            if (uq & 1u) c->fpu_sw |= 0x0200u; // C1 = Q0
+        }
     }
     return res;
+}
+
+static inline double fpu_scale_helper(double st0, double st1) {
+    if (isnan(st0) || isnan(st1)) return st0 + st1;
+    if (isinf(st1)) {
+        if (st1 > 0.0) return (st0 == 0.0) ? NAN : (signbit(st0) ? -INFINITY : INFINITY);
+        return isinf(st0) ? NAN : (signbit(st0) ? -0.0 : 0.0);
+    }
+    double t = trunc(st1);
+    int e = (t > 65536.0) ? 65536 : (t < -65536.0 ? -65536 : (int)t);
+    return ldexp(st0, e);
+}
+
+static inline void fpu_xtract_helper(X86Context* c) {
+    double v = *fpu_reg(c, 0);
+    if (isnan(v)) {
+        *fpu_reg(c, 0) = v;
+        fpu_push(c, v);
+        return;
+    }
+    if (v == 0.0) {
+        *fpu_reg(c, 0) = -INFINITY;
+        fpu_push(c, v); // preserves +/-0.0
+        return;
+    }
+    if (isinf(v)) {
+        *fpu_reg(c, 0) = INFINITY;
+        fpu_push(c, v); // preserves +/-Inf
+        return;
+    }
+    int e = 0;
+    double m = frexp(v, &e);
+    *fpu_reg(c, 0) = (double)(e - 1);
+    fpu_push(c, m * 2.0);
 }
 
 static inline int32_t sse_cvtt_f2i(float v) {
@@ -834,7 +950,17 @@ static inline void bp_spin_unlock(void) {
     __atomic_store_n(&g_bp_unaligned_atomic_lock, 0u, __ATOMIC_RELEASE);
 }
 
-static inline uint32_t atomic_xadd32(uint32_t addr, uint32_t val) {
+static inline uint32_t atomic_xchg32(uint32_t addr, uint32_t val) {
+    if ((addr & 3u) == 0u) {
+        return __atomic_exchange_n((uint32_t*)(g_mem + addr), val, __ATOMIC_SEQ_CST);
+    }
+    bp_spin_lock();
+    uint32_t old = mem_r32(addr);
+    mem_w32(addr, val);
+    bp_spin_unlock();
+    return old;
+}
+static inline uint32_t atomic_add32(uint32_t addr, uint32_t val) {
     if ((addr & 3u) == 0u) {
         return __atomic_fetch_add((uint32_t*)(g_mem + addr), val, __ATOMIC_SEQ_CST);
     }
@@ -844,27 +970,72 @@ static inline uint32_t atomic_xadd32(uint32_t addr, uint32_t val) {
     bp_spin_unlock();
     return old;
 }
+static inline uint32_t atomic_sub32(uint32_t addr, uint32_t val) {
+    if ((addr & 3u) == 0u) {
+        return __atomic_fetch_sub((uint32_t*)(g_mem + addr), val, __ATOMIC_SEQ_CST);
+    }
+    bp_spin_lock();
+    uint32_t old = mem_r32(addr);
+    mem_w32(addr, old - val);
+    bp_spin_unlock();
+    return old;
+}
+static inline uint32_t atomic_and32(uint32_t addr, uint32_t val) {
+    if ((addr & 3u) == 0u) {
+        return __atomic_and_fetch((uint32_t*)(g_mem + addr), val, __ATOMIC_SEQ_CST);
+    }
+    bp_spin_lock();
+    uint32_t r = mem_r32(addr) & val;
+    mem_w32(addr, r);
+    bp_spin_unlock();
+    return r;
+}
+static inline uint32_t atomic_or32(uint32_t addr, uint32_t val) {
+    if ((addr & 3u) == 0u) {
+        return __atomic_or_fetch((uint32_t*)(g_mem + addr), val, __ATOMIC_SEQ_CST);
+    }
+    bp_spin_lock();
+    uint32_t r = mem_r32(addr) | val;
+    mem_w32(addr, r);
+    bp_spin_unlock();
+    return r;
+}
+static inline uint32_t atomic_xor32(uint32_t addr, uint32_t val) {
+    if ((addr & 3u) == 0u) {
+        return __atomic_xor_fetch((uint32_t*)(g_mem + addr), val, __ATOMIC_SEQ_CST);
+    }
+    bp_spin_lock();
+    uint32_t r = mem_r32(addr) ^ val;
+    mem_w32(addr, r);
+    bp_spin_unlock();
+    return r;
+}
+static inline uint32_t atomic_xadd32(uint32_t addr, uint32_t val) {
+    return atomic_add32(addr, val);
+}
 static inline uint32_t atomic_cmpxchg32(X86Context* c, uint32_t addr, uint32_t desired) {
     uint32_t expected = c->eax;
     if ((addr & 3u) == 0u) {
-        if (__atomic_compare_exchange_n((uint32_t*)(g_mem + addr), &expected, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-            c->zf = 1;
+        uint32_t cur = expected;
+        if (__atomic_compare_exchange_n((uint32_t*)(g_mem + addr), &cur, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            (void)alu_sub32(c, expected, expected, 0);
             return expected;
         }
-        c->zf = 0;
-        c->eax = expected;
-        return expected;
+        (void)alu_sub32(c, expected, cur, 0);
+        c->eax = cur;
+        return cur;
     }
     bp_spin_lock();
     uint32_t cur = mem_r32(addr);
     if (cur == expected) {
         mem_w32(addr, desired);
-        c->zf = 1;
+        bp_spin_unlock();
+        (void)alu_sub32(c, expected, expected, 0);
     } else {
-        c->zf = 0;
+        bp_spin_unlock();
+        (void)alu_sub32(c, expected, cur, 0);
         c->eax = cur;
     }
-    bp_spin_unlock();
     return cur;
 }
 static inline void atomic_cmpxchg8b(X86Context* c, uint32_t addr) {
