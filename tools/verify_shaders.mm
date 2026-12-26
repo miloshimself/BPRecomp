@@ -72,7 +72,9 @@ void collect_bndl(const std::string& path, std::vector<ShaderCase>& cases, std::
     std::vector<std::vector<std::pair<std::string, std::string>>> macro_sets = {
         {},
         {{"D_MRT", "1"}, {"D_SOFT_SHADOWS", "1"}, {"D_INTZ", "1"}},
+        {{"D_MRT", "1"}, {"D_SOFT_SHADOWS", "1"}, {"D_MSAA_ENABLED", "1"}},
     };
+    const char* macro_labels[3] = {"[DEF]", "[MRT+SS+INTZ]", "[MRT+SS+MSAA]"};
 
     for (uint32_t i = 0; i < num_res; ++i) {
         size_t eoff = entry_off + i * 64;
@@ -108,7 +110,7 @@ void collect_bndl(const std::string& path, std::vector<ShaderCase>& cases, std::
         }
         for (const auto& [entry, prof] : entries) {
             for (size_t mi = 0; mi < macro_sets.size(); ++mi) {
-                std::string tag = "BNDL[" + std::to_string(i) + "]:" + entry + "(" + prof + ")" + (mi ? "[MRT+SS]" : "[DEF]");
+                std::string tag = "BNDL[" + std::to_string(i) + "]:" + entry + "(" + prof + ")" + macro_labels[mi];
                 cases.push_back({tag, best, entry, prof, macro_sets[mi]});
             }
         }
@@ -118,7 +120,7 @@ void collect_bndl(const std::string& path, std::vector<ShaderCase>& cases, std::
             std::smatch mvs, mps;
             if (!std::regex_search(blk, mvs, re_vs) || !std::regex_search(blk, mps, re_ps)) continue;
             for (size_t mi = 0; mi < macro_sets.size(); ++mi) {
-                std::string tag = "PAIR[" + std::to_string(i) + "]:" + mvs[2].str() + "->" + mps[2].str() + (mi ? "[MRT+SS]" : "[DEF]");
+                std::string tag = "PAIR[" + std::to_string(i) + "]:" + mvs[2].str() + "->" + mps[2].str() + macro_labels[mi];
                 pairs.push_back({tag, best, mvs[2].str(), mvs[1].str(), mps[2].str(), mps[1].str(), macro_sets[mi]});
             }
         }
@@ -156,6 +158,10 @@ void collect_exe(const std::string& path, std::vector<ShaderCase>& cases) {
         if (src.find("D_INTZ") != std::string::npos) {
             cases.push_back({"EXE[" + std::to_string(cur_id) + "]@" + std::to_string(start) + "(" + prof + ")[INTZ]",
                              src, "main", prof, {{"D_INTZ", "1"}}});
+        }
+        if (src.find("D_MSAA_ENABLED") != std::string::npos) {
+            cases.push_back({"EXE[" + std::to_string(cur_id) + "]@" + std::to_string(start) + "(" + prof + ")[MSAA]",
+                             src, "main", prof, {{"D_MSAA_ENABLED", "1"}}});
         }
     }
 }

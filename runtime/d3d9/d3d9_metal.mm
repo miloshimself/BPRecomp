@@ -193,6 +193,48 @@ MTLPixelFormat srgb_view_format_for(MTLPixelFormat pf) {
     }
 }
 
+bool is_mtl_format_msaa_resolvable(MTLPixelFormat pf) {
+    switch (pf) {
+        case MTLPixelFormatBGRA8Unorm:
+        case MTLPixelFormatBGRA8Unorm_sRGB:
+        case MTLPixelFormatRGBA8Unorm:
+        case MTLPixelFormatRGBA8Unorm_sRGB:
+        case MTLPixelFormatRGB10A2Unorm:
+        case MTLPixelFormatBGR10A2Unorm:
+        case MTLPixelFormatR16Float:
+        case MTLPixelFormatRG16Float:
+        case MTLPixelFormatRGBA16Float:
+        case MTLPixelFormatR16Unorm:
+        case MTLPixelFormatRG16Unorm:
+        case MTLPixelFormatRGBA16Unorm:
+        case MTLPixelFormatR8Unorm:
+        case MTLPixelFormatRG8Unorm:
+        case MTLPixelFormatA8Unorm:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_mtl_float32_format(MTLPixelFormat pf) {
+    return pf == MTLPixelFormatR32Float ||
+           pf == MTLPixelFormatRG32Float ||
+           pf == MTLPixelFormatRGBA32Float;
+}
+
+uint8_t normalize_sample_count(id<MTLDevice> dev, uint32_t ms_type) {
+    if (ms_type <= 1) return 1;
+    if (dev && [dev supportsTextureSampleCount:ms_type]) {
+        return static_cast<uint8_t>(ms_type);
+    }
+    for (uint32_t s = 8; s >= 2; s >>= 1) {
+        if (s <= ms_type && dev && [dev supportsTextureSampleCount:s]) {
+            return static_cast<uint8_t>(s);
+        }
+    }
+    return 1;
+}
+
 double srgb_to_linear_channel(double c) {
     return (c <= 0.04045) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
 }
@@ -292,7 +334,11 @@ static float half_to_float(uint16_t h) {
 
 static bool save_mtl_texture_png(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                                  id<MTLTexture> tex, uint32_t slice, uint32_t level,
-                                 const std::string& path) {
+                                 const std::string& path,
+                                 id<MTLFunction> blit_vs_fn = nil,
+                                 id<MTLFunction> resolve_ps_fn = nil,
+                                 id<MTLFunction> resolve_pt_fn = nil,
+                                 id<MTLFunction> resolve_depth_fn = nil) {
     if (!dev || !queue || !tex) return false;
     MTLPixelFormat pf = tex.pixelFormat;
     uint32_t bpp = 0;
@@ -308,13 +354,68 @@ static bool save_mtl_texture_png(id<MTLDevice> dev, id<MTLCommandQueue> queue,
 
     uint32_t w = std::max(1u, static_cast<uint32_t>(tex.width) >> level);
     uint32_t h = std::max(1u, static_cast<uint32_t>(tex.height) >> level);
+
+    // Metal forbids copyFromTexture:toBuffer: on MTLTextureType2DMultisample; resolve to 1x first.
+    id<MTLTexture> read_tex = tex;
+    uint32_t read_slice = slice;
+    uint32_t read_level = level;
+    if (tex.sampleCount > 1) {
+        MTLPixelFormat tmp_pf = is_depth32 ? MTLPixelFormatR32Float : pf;
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:tmp_pf
+                                                                                      width:w height:h mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> tmp = [dev newTextureWithDescriptor:td];
+        if (!tmp) return false;
+        id<MTLCommandBuffer> rcb = [queue commandBuffer];
+        if (!is_depth32 && is_mtl_format_msaa_resolvable(pf)) {
+            MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = tex;
+            rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            rpd.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+            rpd.colorAttachments[0].resolveTexture = tmp;
+            id<MTLRenderCommandEncoder> renc = [rcb renderCommandEncoderWithDescriptor:rpd];
+            [renc endEncoding];
+        } else {
+            id<MTLFunction> rps = is_depth32 ? resolve_depth_fn : (is_mtl_float32_format(pf) ? resolve_pt_fn : resolve_ps_fn);
+            if (!blit_vs_fn || !rps) return false;
+            MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
+            pd.vertexFunction = blit_vs_fn;
+            pd.fragmentFunction = rps;
+            pd.colorAttachments[0].pixelFormat = tmp_pf;
+            NSError* rerr = nil;
+            id<MTLRenderPipelineState> rpso = [dev newRenderPipelineStateWithDescriptor:pd error:&rerr];
+            if (!rpso) return false;
+            MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = tmp;
+            rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> renc = [rcb renderCommandEncoderWithDescriptor:rpd];
+            [renc setRenderPipelineState:rpso];
+            float params[8] = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f };
+            [renc setVertexBytes:params length:sizeof(params) atIndex:0];
+            [renc setFragmentTexture:tex atIndex:0];
+            [renc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            [renc endEncoding];
+        }
+        [rcb commit];
+        [rcb waitUntilCompleted];
+        read_tex = tmp;
+        read_slice = 0;
+        read_level = 0;
+        if (is_depth32) {
+            pf = MTLPixelFormatR32Float;
+            is_depth32 = false;
+        }
+    }
+
     uint32_t bpr = w * bpp;
     id<MTLBuffer> rb = [dev newBufferWithLength:(static_cast<size_t>(bpr) * h) options:MTLResourceStorageModeShared];
     if (!rb) return false;
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
     MTLBlitOption bopt = (pf == MTLPixelFormatDepth32Float_Stencil8) ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
-    [bl copyFromTexture:tex sourceSlice:slice sourceLevel:level
+    [bl copyFromTexture:read_tex sourceSlice:read_slice sourceLevel:read_level
            sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
                toBuffer:rb destinationOffset:0
       destinationBytesPerRow:bpr destinationBytesPerImage:(bpr * h)
@@ -799,6 +900,7 @@ struct TextureObj {
     uint32_t usage = 0;
     uint32_t d3d_fmt = D3DFMT_A8R8G8B8;
     uint32_t pool = 0;
+    uint8_t sample_count = 1;
     bool is_null_rt = false;
     bool is_depth = false;
     bool needs_swizzle_view = false; // True when RT texture needs deferred D3D swizzle on sampling
@@ -843,6 +945,7 @@ struct SurfaceObj {
     uint32_t width = 1;
     uint32_t height = 1;
     uint32_t d3d_fmt = D3DFMT_A8R8G8B8;
+    uint8_t sample_count = 1;
 };
 
 struct ShaderHandleObj {
@@ -879,6 +982,7 @@ struct PSOKey {
     uint8_t alpha_op = 1;
     uint8_t write_mask[4] = {0xF, 0xF, 0xF, 0xF};
     uint8_t instanced_mask = 0;
+    uint8_t sample_count = 1;
     uint32_t strides[4] = {};
 
     bool operator==(const PSOKey& o) const {
@@ -953,6 +1057,7 @@ struct ClearPSOKey {
     uint16_t rt_fmt[4] = {};
     uint16_t ds_fmt = 0;
     uint8_t clear_color = 0;
+    uint8_t sample_count = 1;
 
     bool operator==(const ClearPSOKey& o) const {
         return std::memcmp(this, &o, sizeof(ClearPSOKey)) == 0;
@@ -1029,6 +1134,10 @@ struct MetalD3D9 {
     id<MTLFunction> blit_vs = nil;
     id<MTLFunction> blit_ps = nil;
     id<MTLFunction> present_gamma_ps = nil;
+    id<MTLFunction> resolve_msaa_ps = nil;
+    id<MTLFunction> resolve_msaa_point_ps = nil;
+    id<MTLFunction> resolve_depth_msaa_ps = nil;
+    id<MTLFunction> present_gamma_msaa_ps = nil;
     id<MTLFunction> clear_vs = nil;
     id<MTLFunction> clear_ps = nil;
     id<MTLFunction> fallback_vs = nil;
@@ -1043,6 +1152,7 @@ struct MetalD3D9 {
     id<MTLSamplerState> point_sampler = nil;
     std::unordered_map<uint32_t, id<MTLRenderPipelineState>> blit_psos;
     std::unordered_map<uint32_t, id<MTLRenderPipelineState>> present_gamma_psos;
+    std::unordered_map<uint32_t, id<MTLRenderPipelineState>> msaa_resolve_psos;
     std::unordered_map<ClearPSOKey, id<MTLRenderPipelineState>, ClearPSOKeyHash> clear_psos;
     std::unordered_map<uint8_t, id<MTLDepthStencilState>> clear_depth_states;
 
@@ -1050,6 +1160,7 @@ struct MetalD3D9 {
     uint32_t bb_width = 1280;
     uint32_t bb_height = 720;
     uint32_t bb_fmt = D3DFMT_A8R8G8B8;
+    uint8_t bb_sample_count = 1;
     uint32_t bb_tex_id = 0;
     uint32_t bb_surf_id = 0;
     uint32_t bb_surf_va = 0;
@@ -1446,6 +1557,8 @@ struct MetalD3D9 {
     dispatch_semaphore_t frame_sema = nullptr;
     bool frame_sema_acquired = false;
     bool active_pass_has_ds = false;
+    uint8_t active_sample_count = 1;
+    uint8_t active_rt_mask = 0;
     uint32_t active_rt_w = 1280;
     uint32_t active_rt_h = 720;
     std::vector<std::pair<std::shared_ptr<BufferObj>, id<MTLBuffer>>> retired_bufs;
@@ -1626,6 +1739,40 @@ fragment float4 present_gamma_ps(BlitOut in [[stage_in]],
     float b = lut.sample(lut_smp, float2(saturate(c.b), 0.5f)).b;
     return float4(r, g, b, c.a);
 }
+fragment float4 resolve_msaa_ps(BlitOut in [[stage_in]], texture2d_ms<float> tex [[texture(0)]]) {
+    uint2 dims = uint2(tex.get_width(), tex.get_height());
+    uint2 px = clamp(uint2(in.uv * float2(dims)), uint2(0u), dims - uint2(1u));
+    uint n = tex.get_num_samples();
+    float4 sum = float4(0.0f);
+    for (uint i = 0; i < n; ++i) sum += tex.read(px, i);
+    return sum / float(max(n, 1u));
+}
+fragment float4 resolve_msaa_point_ps(BlitOut in [[stage_in]], texture2d_ms<float> tex [[texture(0)]]) {
+    uint2 dims = uint2(tex.get_width(), tex.get_height());
+    uint2 px = clamp(uint2(in.uv * float2(dims)), uint2(0u), dims - uint2(1u));
+    return tex.read(px, 0);
+}
+fragment float4 resolve_depth_msaa_ps(BlitOut in [[stage_in]], depth2d_ms<float> tex [[texture(0)]]) {
+    uint2 dims = uint2(tex.get_width(), tex.get_height());
+    uint2 px = clamp(uint2(in.uv * float2(dims)), uint2(0u), dims - uint2(1u));
+    float d = tex.read(px, 0);
+    return float4(d, d, d, 1.0f);
+}
+fragment float4 present_gamma_msaa_ps(BlitOut in [[stage_in]],
+                                      texture2d_ms<float> tex [[texture(0)]],
+                                      texture2d<float> lut [[texture(1)]]) {
+    uint2 dims = uint2(tex.get_width(), tex.get_height());
+    uint2 px = clamp(uint2(in.uv * float2(dims)), uint2(0u), dims - uint2(1u));
+    uint n = tex.get_num_samples();
+    float4 sum = float4(0.0f);
+    for (uint i = 0; i < n; ++i) sum += tex.read(px, i);
+    float4 c = sum / float(max(n, 1u));
+    constexpr sampler lut_smp(coord::normalized, address::clamp_to_edge, filter::linear);
+    float r = lut.sample(lut_smp, float2(saturate(c.r), 0.5f)).r;
+    float g = lut.sample(lut_smp, float2(saturate(c.g), 0.5f)).g;
+    float b = lut.sample(lut_smp, float2(saturate(c.b), 0.5f)).b;
+    return float4(r, g, b, c.a);
+}
 struct ClearParams {
     float4 rect;  // xy = uv min (0..1), zw = uv size
     float4 color; // rgba
@@ -1681,6 +1828,10 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             blit_vs = [builtin_lib newFunctionWithName:@"blit_vs"];
             blit_ps = [builtin_lib newFunctionWithName:@"blit_ps"];
             present_gamma_ps = [builtin_lib newFunctionWithName:@"present_gamma_ps"];
+            resolve_msaa_ps = [builtin_lib newFunctionWithName:@"resolve_msaa_ps"];
+            resolve_msaa_point_ps = [builtin_lib newFunctionWithName:@"resolve_msaa_point_ps"];
+            resolve_depth_msaa_ps = [builtin_lib newFunctionWithName:@"resolve_depth_msaa_ps"];
+            present_gamma_msaa_ps = [builtin_lib newFunctionWithName:@"present_gamma_msaa_ps"];
             clear_vs = [builtin_lib newFunctionWithName:@"clear_vs"];
             clear_ps = [builtin_lib newFunctionWithName:@"clear_ps"];
             fallback_vs = [builtin_lib newFunctionWithName:@"fallback_vs"];
@@ -1894,9 +2045,10 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         return (it != textures.end()) ? it->second : nullptr;
     }
 
-    uint32_t create_backbuffers(uint32_t w, uint32_t h) {
+    uint32_t create_backbuffers(uint32_t w, uint32_t h, uint8_t sample_count = 1) {
         bb_width = std::max(1u, w);
         bb_height = std::max(1u, h);
+        bb_sample_count = normalize_sample_count(dev, sample_count);
         vp = {0, 0, bb_width, bb_height, 0.0f, 1.0f};
         scissor = {0, 0, static_cast<int32_t>(bb_width), static_cast<int32_t>(bb_height)};
 
@@ -1951,11 +2103,16 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         bb_tex->width = bb_width;
         bb_tex->height = bb_height;
         bb_tex->d3d_fmt = D3DFMT_A8R8G8B8;
+        bb_tex->sample_count = bb_sample_count;
         if (dev) {
             MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                           width:bb_width
                                                                                          height:bb_height
                                                                                       mipmapped:NO];
+            if (bb_sample_count > 1) {
+                td.textureType = MTLTextureType2DMultisample;
+                td.sampleCount = bb_sample_count;
+            }
             td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
             td.storageMode = MTLStorageModePrivate;
             bb_tex->mtl_tex = [dev newTextureWithDescriptor:td];
@@ -1969,6 +2126,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         bb_s->width = bb_width;
         bb_s->height = bb_height;
         bb_s->d3d_fmt = D3DFMT_A8R8G8B8;
+        bb_s->sample_count = bb_sample_count;
         surfaces[bb_s->id] = bb_s;
         bb_surf_id = bb_s->id;
         bb_surf_va = alloc_com_obj(vt_surface, bb_s->id);
@@ -1980,12 +2138,17 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         ds_tex->width = bb_width;
         ds_tex->height = bb_height;
         ds_tex->d3d_fmt = D3DFMT_D24S8;
+        ds_tex->sample_count = bb_sample_count;
         ds_tex->is_depth = true;
         if (dev) {
             MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
                                                                                           width:bb_width
                                                                                          height:bb_height
                                                                                       mipmapped:NO];
+            if (bb_sample_count > 1) {
+                td.textureType = MTLTextureType2DMultisample;
+                td.sampleCount = bb_sample_count;
+            }
             td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
             td.storageMode = MTLStorageModePrivate;
             ds_tex->mtl_tex = [dev newTextureWithDescriptor:td];
@@ -1999,6 +2162,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         ds_s->width = bb_width;
         ds_s->height = bb_height;
         ds_s->d3d_fmt = D3DFMT_D24S8;
+        ds_s->sample_count = bb_sample_count;
         surfaces[ds_s->id] = ds_s;
         ds_surf_id = ds_s->id;
         ds_surf_va = alloc_com_obj(vt_surface, ds_s->id);
@@ -2078,6 +2242,8 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         bool has_any_att = false;
         uint32_t rt_w = bb_width, rt_h = bb_height;
+        uint8_t pass_samples = 1;
+        uint8_t rt_mask = 0;
         bool srgb_write = (rs[194] != 0);
 
         for (int i = 0; i < 4; ++i) {
@@ -2085,6 +2251,8 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             if (!s) continue;
             auto t = textures.count(s->tex_id) ? textures[s->tex_id] : nullptr;
             if (!t || !t->mtl_tex || t->is_null_rt) continue;
+            uint8_t ts = std::max<uint8_t>(1, static_cast<uint8_t>(t->mtl_tex.sampleCount));
+            if (has_any_att && ts != pass_samples) continue;
             id<MTLTexture> att_tex = get_rt_texture(t, srgb_write);
             rpd.colorAttachments[i].texture = att_tex;
             rpd.colorAttachments[i].level = s->level;
@@ -2101,7 +2269,8 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             }
             rpd.colorAttachments[i].clearColor = cc;
             rpd.colorAttachments[i].storeAction = MTLStoreActionStore;
-            if (!has_any_att) { rt_w = s->width; rt_h = s->height; }
+            if (!has_any_att) { rt_w = s->width; rt_h = s->height; pass_samples = ts; }
+            rt_mask |= static_cast<uint8_t>(1u << i);
             has_any_att = true;
         }
 
@@ -2109,9 +2278,10 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         bool attached_ds = false;
         if (ds && textures.count(ds->tex_id)) {
             auto dt = textures[ds->tex_id];
-            // Only attach DS if no color RT is bound OR DS is at least as large as RT0
-            // (Metal shrinks render pass dimensions to min(color, depth), which would clip/fail scissor!)
-            if (dt && dt->mtl_tex && (!has_any_att || (ds->width >= rt_w && ds->height >= rt_h))) {
+            uint8_t ds_samples = (dt && dt->mtl_tex) ? std::max<uint8_t>(1, static_cast<uint8_t>(dt->mtl_tex.sampleCount)) : 1;
+            // Only attach DS if no color RT is bound OR DS is at least as large as RT0 AND has matching sampleCount
+            // (Metal shrinks render pass dimensions to min(color, depth) and forbids mismatched attachment sampleCount!)
+            if (dt && dt->mtl_tex && (!has_any_att || (ds->width >= rt_w && ds->height >= rt_h && ds_samples == pass_samples))) {
                 rpd.depthAttachment.texture = dt->mtl_tex;
                 rpd.depthAttachment.level = ds->level;
                 rpd.depthAttachment.slice = ds->slice;
@@ -2126,7 +2296,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
                     rpd.stencilAttachment.clearStencil = clear_stencil;
                     rpd.stencilAttachment.storeAction = MTLStoreActionStore;
                 }
-                if (!has_any_att) { rt_w = ds->width; rt_h = ds->height; }
+                if (!has_any_att) { rt_w = ds->width; rt_h = ds->height; pass_samples = ds_samples; }
                 has_any_att = true;
                 attached_ds = true;
             }
@@ -2138,8 +2308,12 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         enc = [cmd_buf renderCommandEncoderWithDescriptor:rpd];
         if (!enc) return false;
         pass_active = true;
-        if (active_pass_has_ds != attached_ds) pso_dirty = true;
+        if (active_pass_has_ds != attached_ds || active_sample_count != pass_samples || active_rt_mask != rt_mask) {
+            pso_dirty = true;
+        }
         active_pass_has_ds = attached_ds;
+        active_sample_count = pass_samples;
+        active_rt_mask = rt_mask;
         active_rt_w = rt_w;
         active_rt_h = rt_h;
         reset_encoder_state();
@@ -2378,13 +2552,14 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         uint32_t up_stride,
         uint8_t instanced_mask) {
 
-        PSOKey k;
+        PSOKey k{};
         k.vs_id = vs_c ? vs_c->obj_id : 0;
         k.ps_id = ps_c ? ps_c->obj_id : 0;
         k.vdecl_id = vdecl ? vdecl->id : 0;
         k.fvf = vdecl ? 0 : cur_fvf;
         bool srgb_write = (rs[194] != 0);
         for (int i = 0; i < 4; ++i) {
+            if (!(active_rt_mask & (1u << i))) continue;
             auto s = get_surface(cur_rt_va[i]);
             if (s && textures.count(s->tex_id) && textures[s->tex_id]->mtl_tex && !textures[s->tex_id]->is_null_rt) {
                 id<MTLTexture> att_tex = get_rt_texture(textures[s->tex_id], srgb_write);
@@ -2410,6 +2585,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         k.write_mask[2] = static_cast<uint8_t>(rs[191] & 0xFu);
         k.write_mask[3] = static_cast<uint8_t>(rs[192] & 0xFu);
         k.instanced_mask = instanced_mask;
+        k.sample_count = std::max<uint8_t>(1, active_sample_count);
         for (int s = 0; s < 4; ++s) {
             k.strides[s] = (s == 0 && up_stride > 0) ? up_stride : streams[s].stride;
         }
@@ -2418,6 +2594,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         if (it != pso_cache.end()) return it->second;
 
         MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
+        pd.rasterSampleCount = k.sample_count;
         id<MTLFunction> vfn = vs_c ? vs_c->wait_mtl_fn() : nil;
         id<MTLFunction> pfn = ps_c ? ps_c->wait_mtl_fn() : nil;
         pd.vertexFunction = vfn ? vfn : fallback_vs;
@@ -2526,12 +2703,13 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         return pso;
     }
 
-    id<MTLRenderPipelineState> get_blit_pso(MTLPixelFormat dst_fmt, bool with_gamma = false) {
-        uint32_t key = static_cast<uint32_t>(dst_fmt);
+    id<MTLRenderPipelineState> get_blit_pso(MTLPixelFormat dst_fmt, bool with_gamma = false, uint32_t dst_samples = 1) {
+        uint32_t key = static_cast<uint32_t>(dst_fmt) | (std::max(1u, dst_samples) << 16);
         auto& cache = with_gamma ? present_gamma_psos : blit_psos;
         auto it = cache.find(key);
         if (it != cache.end()) return it->second;
         MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
+        pd.rasterSampleCount = std::max(1u, dst_samples);
         pd.vertexFunction = blit_vs;
         pd.fragmentFunction = (with_gamma && present_gamma_ps) ? present_gamma_ps : blit_ps;
         pd.colorAttachments[0].pixelFormat = dst_fmt;
@@ -2540,10 +2718,28 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         return pso;
     }
 
+    // mode: 0 = average resolve_msaa_ps, 1 = sample-0 resolve_msaa_point_ps, 2 = present_gamma_msaa_ps
+    id<MTLRenderPipelineState> get_msaa_resolve_pso(MTLPixelFormat dst_fmt, uint32_t mode, uint32_t dst_samples = 1) {
+        uint32_t key = static_cast<uint32_t>(dst_fmt) | (mode << 16) | (std::max(1u, dst_samples) << 20);
+        auto it = msaa_resolve_psos.find(key);
+        if (it != msaa_resolve_psos.end()) return it->second;
+        MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
+        pd.rasterSampleCount = std::max(1u, dst_samples);
+        pd.vertexFunction = blit_vs;
+        if (mode == 2 && present_gamma_msaa_ps) pd.fragmentFunction = present_gamma_msaa_ps;
+        else if (mode == 1 && resolve_msaa_point_ps) pd.fragmentFunction = resolve_msaa_point_ps;
+        else pd.fragmentFunction = resolve_msaa_ps;
+        pd.colorAttachments[0].pixelFormat = dst_fmt;
+        id<MTLRenderPipelineState> pso = create_pso_with_archive(pd, mode == 2 ? "present_gamma_msaa" : (mode == 1 ? "resolve_msaa_pt" : "resolve_msaa"));
+        msaa_resolve_psos[key] = pso;
+        return pso;
+    }
+
     id<MTLRenderPipelineState> get_clear_pso(bool clear_col) {
-        ClearPSOKey k;
+        ClearPSOKey k{};
         bool srgb_write = (rs[194] != 0);
         for (int i = 0; i < 4; ++i) {
+            if (!(active_rt_mask & (1u << i))) continue;
             auto s = get_surface(cur_rt_va[i]);
             if (s && textures.count(s->tex_id) && textures[s->tex_id]->mtl_tex && !textures[s->tex_id]->is_null_rt) {
                 id<MTLTexture> att_tex = get_rt_texture(textures[s->tex_id], srgb_write);
@@ -2557,10 +2753,12 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             }
         }
         k.clear_color = clear_col ? 1 : 0;
+        k.sample_count = std::max<uint8_t>(1, active_sample_count);
         auto it = clear_psos.find(k);
         if (it != clear_psos.end()) return it->second;
 
         MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
+        pd.rasterSampleCount = k.sample_count;
         pd.vertexFunction = clear_vs;
         pd.fragmentFunction = clear_ps;
         for (int i = 0; i < 4; ++i) {
@@ -2613,6 +2811,57 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         ensure_cmd_buf();
         if (!cmd_buf) return;
 
+        bool use_gamma = apply_gamma && gamma_ramp_custom && gamma_lut_tex != nil;
+        bool full_src_cover = (sx0 == 0.0f && sy0 == 0.0f && sw == 1.0f && sh == 1.0f);
+        bool full_dst_cover = (dx0 <= 0.0f && dy0 <= 0.0f && (dx0 + dw) >= 1.0f && (dy0 + dh) >= 1.0f);
+
+        if (src.sampleCount > 1) {
+            uint32_t dst_w = std::max(1u, static_cast<uint32_t>(dst.width) >> dst_level);
+            uint32_t dst_h = std::max(1u, static_cast<uint32_t>(dst.height) >> dst_level);
+            // Fast path: native Apple GPU hardware MSAA resolve (zero fragment shader cost!)
+            // Preserves src via MTLStoreActionStoreAndMultisampleResolve when formats/sizes match
+            // and src has identity swizzle (Metal forbids non-identity swizzle on render pass attachments).
+            MTLTextureSwizzleChannels swz = src.swizzle;
+            bool ident_swz = (swz.red == MTLTextureSwizzleRed && swz.green == MTLTextureSwizzleGreen &&
+                              swz.blue == MTLTextureSwizzleBlue && swz.alpha == MTLTextureSwizzleAlpha);
+            if (dst.sampleCount == 1 && !use_gamma && linear && full_src_cover && full_dst_cover &&
+                ident_swz && (src.usage & MTLTextureUsageRenderTarget) &&
+                src.width == dst_w && src.height == dst_h &&
+                src.pixelFormat == dst.pixelFormat &&
+                is_mtl_format_msaa_resolvable(src.pixelFormat)) {
+                MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                rpd.colorAttachments[0].texture = src;
+                rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                rpd.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+                rpd.colorAttachments[0].resolveTexture = dst;
+                rpd.colorAttachments[0].resolveSlice = dst_slice;
+                rpd.colorAttachments[0].resolveLevel = dst_level;
+                id<MTLRenderCommandEncoder> renc = [cmd_buf renderCommandEncoderWithDescriptor:rpd];
+                [renc endEncoding];
+                return;
+            }
+            // Shader resolve path for R32Float (sample 0 to preserve depth+2.0 stencil encoding!),
+            // POINT-filtered resolves, sub-rect/resized resolves, or custom gamma Present.
+            uint32_t rmode = use_gamma ? 2u : ((!linear || is_mtl_float32_format(src.pixelFormat)) ? 1u : 0u);
+            MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = dst;
+            rpd.colorAttachments[0].slice = dst_slice;
+            rpd.colorAttachments[0].level = dst_level;
+            rpd.colorAttachments[0].loadAction = full_dst_cover ? MTLLoadActionDontCare : MTLLoadActionLoad;
+            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> benc = [cmd_buf renderCommandEncoderWithDescriptor:rpd];
+            id<MTLRenderPipelineState> pso = get_msaa_resolve_pso(dst.pixelFormat, rmode, static_cast<uint32_t>(dst.sampleCount));
+            if (!benc || !pso) { if (benc) [benc endEncoding]; return; }
+            [benc setRenderPipelineState:pso];
+            float params[8] = { sx0, sy0, sw, sh, dx0, dy0, dw, dh };
+            [benc setVertexBytes:params length:sizeof(params) atIndex:0];
+            [benc setFragmentTexture:src atIndex:0];
+            if (rmode == 2u) [benc setFragmentTexture:gamma_lut_tex atIndex:1];
+            [benc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            [benc endEncoding];
+            return;
+        }
+
         id<MTLTexture> src_view = src;
         if (src_slice > 0 || src_level > 0 || src.textureType != MTLTextureType2D) {
             uint32_t safe_lvl = std::min<uint32_t>(src_level, static_cast<uint32_t>(src.mipmapLevelCount > 0 ? src.mipmapLevelCount - 1 : 0));
@@ -2627,7 +2876,6 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             }
         }
 
-        bool full_dst_cover = (dx0 <= 0.0f && dy0 <= 0.0f && (dx0 + dw) >= 1.0f && (dy0 + dh) >= 1.0f);
         MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = dst;
         rpd.colorAttachments[0].slice = dst_slice;
@@ -2635,9 +2883,8 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         rpd.colorAttachments[0].loadAction = full_dst_cover ? MTLLoadActionDontCare : MTLLoadActionLoad;
         rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
 
-        bool use_gamma = apply_gamma && gamma_ramp_custom && gamma_lut_tex != nil;
         id<MTLRenderCommandEncoder> benc = [cmd_buf renderCommandEncoderWithDescriptor:rpd];
-        id<MTLRenderPipelineState> pso = get_blit_pso(dst.pixelFormat, use_gamma);
+        id<MTLRenderPipelineState> pso = get_blit_pso(dst.pixelFormat, use_gamma, static_cast<uint32_t>(dst.sampleCount));
         if (!benc || !pso) { if (benc) [benc endEncoding]; return; }
 
         [benc setRenderPipelineState:pso];
@@ -2853,7 +3100,8 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
                 enc_ps_tex[s] = mt;
                 perf_win_tex_binds++;
             }
-            int di = is_depth_tex ? 1 : 0;
+            bool force_nearest = is_depth_tex || (mt && is_mtl_float32_format(mt.pixelFormat));
+            int di = force_nearest ? 1 : 0;
             if (smp_dirty_mask & (1u << s)) {
                 cached_smp[s][0] = nil;
                 cached_smp[s][1] = nil;
@@ -3124,6 +3372,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         s->width = std::max(1u, t->width >> level);
         s->height = std::max(1u, t->height >> level);
         s->d3d_fmt = t->d3d_fmt;
+        s->sample_count = t->sample_count;
         surfaces[s->id] = s;
         uint32_t va = alloc_com_obj(vt_surface, s->id);
         t->surf_vas[key] = va;
@@ -3152,8 +3401,8 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         inspect_anomalies.clear();
         if (inspect_fp) {
             std::fprintf(inspect_fp,
-                         "=== Burnout Paradise Live Frame Inspector: frame #%llu (backbuffer %ux%u) ===\n",
-                         static_cast<unsigned long long>(fnum), bb_width, bb_height);
+                         "=== Burnout Paradise Live Frame Inspector: frame #%llu (backbuffer %ux%u, MSAA=%ux) ===\n",
+                         static_cast<unsigned long long>(fnum), bb_width, bb_height, bb_sample_count);
         }
     }
 
@@ -3181,7 +3430,8 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
                       inspect_pass_idx, use_ds ? "ds" : tag, snap_t->obj_id,
                       snap_s->width, snap_s->height, d3d_fmt_name(snap_t->d3d_fmt));
         std::string full_path = inspect_dir + "/" + fname;
-        bool saved = save_mtl_texture_png(dev, queue, snap_t->mtl_tex, snap_s->slice, snap_s->level, full_path);
+        bool saved = save_mtl_texture_png(dev, queue, snap_t->mtl_tex, snap_s->slice, snap_s->level, full_path,
+                                          blit_vs, resolve_msaa_ps, resolve_msaa_point_ps, resolve_depth_msaa_ps);
         std::fprintf(inspect_fp, "  >> [SNAPSHOT #%02u] %s (%u draws in pass, saved=%d)\n",
                      inspect_pass_idx, fname, inspect_draws_in_pass, saved ? 1 : 0);
         inspect_pass_idx++;
@@ -3217,13 +3467,14 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         uint32_t d_idx = inspect_draw_idx++;
         inspect_draws_in_pass++;
         std::fprintf(inspect_fp,
-                     "#%04u %s(%s, prims=%u, inst=%u) RT0=%s(t%u %ux%u %s%s) DS=%s(t%u %ux%u %s) VP=(%u,%u,%u,%u)\n",
+                     "#%04u %s(%s, prims=%u, inst=%u) RT0=%s(t%u %ux%u %s%s ms=%u) DS=%s(t%u %ux%u %s ms=%u) VP=(%u,%u,%u,%u)\n",
                      d_idx, api, d3d_prim_name(pt), prim_count, inst,
                      (t0 && t0->obj_id == bb_tex_id) ? "BB" : "RT",
                      t0 ? t0->obj_id : 0u, s0 ? s0->width : 0u, s0 ? s0->height : 0u,
                      t0 ? d3d_fmt_name(t0->d3d_fmt) : "NONE", rs[194] ? "+sRGB" : "",
+                     t0 ? t0->sample_count : 0u,
                      dt ? "DS" : "-", dt ? dt->obj_id : 0u, ds ? ds->width : 0u, ds ? ds->height : 0u,
-                     dt ? d3d_fmt_name(dt->d3d_fmt) : "NONE",
+                     dt ? d3d_fmt_name(dt->d3d_fmt) : "NONE", dt ? dt->sample_count : 0u,
                      vp.x, vp.y, vp.w, vp.h);
         float db_v = 0.0f, sb_v = 0.0f;
         std::memcpy(&db_v, &rs[195], 4);
@@ -3333,7 +3584,8 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             auto bb = textures[bb_tex_id];
             char fname[128];
             std::snprintf(fname, sizeof(fname), "final_backbuffer_%ux%u.png", bb->width, bb->height);
-            bool saved = save_mtl_texture_png(dev, queue, bb->mtl_tex, 0, 0, inspect_dir + "/" + fname);
+            bool saved = save_mtl_texture_png(dev, queue, bb->mtl_tex, 0, 0, inspect_dir + "/" + fname,
+                                              blit_vs, resolve_msaa_ps, resolve_msaa_point_ps, resolve_depth_msaa_ps);
             std::fprintf(inspect_fp, "\n=== FINAL BACKBUFFER: %s (saved=%d) ===\n", fname, saved ? 1 : 0);
         }
         std::fprintf(inspect_fp, "\n=== AUTOMATED PARITY ANOMALY REPORT (%zu categories) ===\n",
@@ -4191,7 +4443,7 @@ void build_all_vtables() {
                 mem_w32(pdesc + 4, 1u); // D3DRTYPE_SURFACE
                 mem_w32(pdesc + 8, 0);
                 mem_w32(pdesc + 12, 0);
-                mem_w32(pdesc + 16, 0);
+                mem_w32(pdesc + 16, (s->sample_count > 1) ? static_cast<uint32_t>(s->sample_count) : 0u);
                 mem_w32(pdesc + 20, 0);
                 mem_w32(pdesc + 24, s->width);
                 mem_w32(pdesc + 28, s->height);
@@ -4507,7 +4759,12 @@ void build_all_vtables() {
             g.end_render_pass();
             if (pp) {
                 uint32_t w = mem_r32(pp + 0), h = mem_r32(pp + 4);
-                if (w > 0 && h > 0) g.create_backbuffers(w, h);
+                uint32_t ms_type = mem_r32(pp + 16);
+                uint8_t ms = normalize_sample_count(g.dev, ms_type);
+                if (w > 0 && h > 0) {
+                    g.create_backbuffers(w, h, ms);
+                    std::fprintf(stderr, "[D3D9/Metal] Dev::Reset(%ux%u, MSAA=%ux)\n", w, h, g.bb_sample_count);
+                }
             }
             g.init_default_render_states();
             for (int i = 0; i < 16; ++i) { g.cur_tex_va[i] = 0; g.cur_tex_obj[i].reset(); }
@@ -4641,10 +4898,31 @@ void build_all_vtables() {
                         auto bb = g.textures[g.bb_tex_id];
                         if (bb && bb->mtl_tex) {
                             uint32_t w = bb->width, h = bb->height;
+                            id<MTLTexture> read_tex = bb->mtl_tex;
+                            if (read_tex.sampleCount > 1) {
+                                MTLTextureDescriptor* rtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:read_tex.pixelFormat
+                                                                                                               width:w height:h mipmapped:NO];
+                                rtd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                                rtd.storageMode = MTLStorageModePrivate;
+                                id<MTLTexture> resolved = [g.dev newTextureWithDescriptor:rtd];
+                                if (resolved) {
+                                    id<MTLCommandBuffer> rcb = [g.queue commandBuffer];
+                                    MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                                    rpd.colorAttachments[0].texture = read_tex;
+                                    rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                                    rpd.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+                                    rpd.colorAttachments[0].resolveTexture = resolved;
+                                    id<MTLRenderCommandEncoder> renc = [rcb renderCommandEncoderWithDescriptor:rpd];
+                                    [renc endEncoding];
+                                    [rcb commit];
+                                    [rcb waitUntilCompleted];
+                                    read_tex = resolved;
+                                }
+                            }
                             id<MTLBuffer> readback = [g.dev newBufferWithLength:(w * h * 4u) options:MTLResourceStorageModeShared];
                             id<MTLCommandBuffer> cb = [g.queue commandBuffer];
                             id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-                            [bl copyFromTexture:bb->mtl_tex sourceSlice:0 sourceLevel:0
+                            [bl copyFromTexture:read_tex sourceSlice:0 sourceLevel:0
                                    sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
                                        toBuffer:readback destinationOffset:0
                               destinationBytesPerRow:(w * 4u) destinationBytesPerImage:(w * h * 4u)];
@@ -4914,7 +5192,7 @@ void build_all_vtables() {
         });
 
         // 28: CreateRenderTarget / 29: CreateDepthStencilSurface / 36: CreateOffscreenPlainSurface
-        auto make_standalone_surf = [](uint32_t w, uint32_t h, uint32_t fmt, bool is_ds, bool lockable, uint32_t ppsurf) {
+        auto make_standalone_surf = [](uint32_t w, uint32_t h, uint32_t fmt, uint32_t ms_type, bool is_ds, bool lockable, uint32_t ppsurf) {
             auto& g = g_d3d(); std::lock_guard<std::mutex> lk(g.mtx);
             auto t = std::make_shared<TextureObj>();
             t->obj_id = g.next_id++;
@@ -4923,14 +5201,21 @@ void build_all_vtables() {
             t->d3d_fmt = fmt;
             t->is_null_rt = (fmt == D3DFMT_NULL);
             t->is_depth = is_ds || is_depth_format(fmt);
+            uint8_t sc = (t->is_null_rt || fmt == D3DFMT_INTZ) ? 1 : normalize_sample_count(g.dev, ms_type);
+            t->sample_count = sc;
             if (g.dev && !t->is_null_rt) {
                 MTLPixelFormat mf = d3d_to_mtl_format(fmt);
                 MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mf
                                                                                               width:t->width height:t->height mipmapped:NO];
+                if (sc > 1) {
+                    td.textureType = MTLTextureType2DMultisample;
+                    td.sampleCount = sc;
+                }
                 MTLTextureUsage mu = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
                 if (!t->is_depth && srgb_view_format_for(mf) != MTLPixelFormatInvalid) mu |= MTLTextureUsagePixelFormatView;
                 td.usage = mu;
-                td.storageMode = lockable ? MTLStorageModeShared : MTLStorageModePrivate;
+                // Metal requires MTLStorageModePrivate for MTLTextureType2DMultisample
+                td.storageMode = (lockable && sc == 1) ? MTLStorageModeShared : MTLStorageModePrivate;
                 MTLTextureSwizzleChannels sw{};
                 if (get_d3d_swizzle(fmt, sw)) {
                     t->needs_swizzle_view = true;
@@ -4943,11 +5228,11 @@ void build_all_vtables() {
             if (ppsurf) mem_w32(ppsurf, sva);
         };
         vt[28] = th("Dev::CreateRenderTarget", [make_standalone_surf](X86Context* c) {
-            make_standalone_surf(stack_arg(c, 1), stack_arg(c, 2), stack_arg(c, 3), false, stack_arg(c, 6) != 0, stack_arg(c, 7));
+            make_standalone_surf(stack_arg(c, 1), stack_arg(c, 2), stack_arg(c, 3), stack_arg(c, 4), false, stack_arg(c, 6) != 0, stack_arg(c, 7));
             ret_stdcall(c, 9, S_OK_VAL);
         });
         vt[29] = th("Dev::CreateDepthStencilSurface", [make_standalone_surf](X86Context* c) {
-            make_standalone_surf(stack_arg(c, 1), stack_arg(c, 2), stack_arg(c, 3), true, false, stack_arg(c, 7));
+            make_standalone_surf(stack_arg(c, 1), stack_arg(c, 2), stack_arg(c, 3), stack_arg(c, 4), true, false, stack_arg(c, 7));
             ret_stdcall(c, 9, S_OK_VAL);
         });
         // 30: UpdateSurface(this, pSourceSurface, pSourceRect, pDestinationSurface, pDestPoint)
@@ -5048,10 +5333,25 @@ void build_all_vtables() {
                     if (w > 0 && h > 0 && bpi > 0) {
                         g.end_render_pass();
                         g.ensure_cmd_buf();
+                        id<MTLTexture> read_tex = st->mtl_tex;
+                        uint32_t read_slice = ss->slice, read_level = ss->level;
+                        if (read_tex.sampleCount > 1 && g.cmd_buf) {
+                            MTLTextureDescriptor* rtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:read_tex.pixelFormat
+                                                                                                           width:ss->width height:ss->height mipmapped:NO];
+                            rtd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                            rtd.storageMode = MTLStorageModePrivate;
+                            id<MTLTexture> tmp = [g.dev newTextureWithDescriptor:rtd];
+                            if (tmp) {
+                                g.blit_texture(read_tex, 0, 0, 0, 0, 1, 1, tmp, 0, 0, 0, 0, 1, 1, true, false);
+                                read_tex = tmp;
+                                read_slice = 0;
+                                read_level = 0;
+                            }
+                        }
                         id<MTLBuffer> rb = [g.dev newBufferWithLength:bpi options:MTLResourceStorageModeShared];
                         if (rb && g.cmd_buf) {
                             auto bl = [g.cmd_buf blitCommandEncoder];
-                            [bl copyFromTexture:st->mtl_tex sourceSlice:ss->slice sourceLevel:ss->level
+                            [bl copyFromTexture:read_tex sourceSlice:read_slice sourceLevel:read_level
                                    sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
                                        toBuffer:rb destinationOffset:0
                               destinationBytesPerRow:pitch destinationBytesPerImage:bpi];
@@ -5140,9 +5440,9 @@ void build_all_vtables() {
                     }
                     if (g.inspect_active && g.inspect_fp) {
                         std::fprintf(g.inspect_fp,
-                                     "[STRETCH] src=t%u(%ux%u %s) -> dst=t%u(%ux%u %s) filter=%s\n",
-                                     st->obj_id, ss->width, ss->height, d3d_fmt_name(st->d3d_fmt),
-                                     dt->obj_id, ds->width, ds->height, d3d_fmt_name(dt->d3d_fmt),
+                                     "[STRETCH] src=t%u(%ux%u %s ms=%u) -> dst=t%u(%ux%u %s ms=%u) filter=%s\n",
+                                     st->obj_id, ss->width, ss->height, d3d_fmt_name(st->d3d_fmt), st->sample_count,
+                                     dt->obj_id, ds->width, ds->height, d3d_fmt_name(dt->d3d_fmt), dt->sample_count,
                                      d3d_filt_name(filter));
                     }
                 }
@@ -5185,6 +5485,7 @@ void build_all_vtables() {
                             int32_t ry1 = std::clamp<int32_t>(static_cast<int32_t>(mem_r32(rect_va + 12)), ry0, static_cast<int32_t>(ds->height));
                             if (rx1 > rx0 && ry1 > ry0) {
                                 MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
+                                pd.rasterSampleCount = dt->mtl_tex.sampleCount;
                                 pd.vertexFunction = g.clear_vs;
                                 pd.fragmentFunction = g.clear_ps;
                                 pd.colorAttachments[0].pixelFormat = dt->mtl_tex.pixelFormat;
@@ -5213,7 +5514,7 @@ void build_all_vtables() {
             ret_stdcall(c, 4, S_OK_VAL);
         });
         vt[36] = th("Dev::CreateOffscreenPlainSurface", [make_standalone_surf](X86Context* c) {
-            make_standalone_surf(stack_arg(c, 1), stack_arg(c, 2), stack_arg(c, 3), false, true, stack_arg(c, 5));
+            make_standalone_surf(stack_arg(c, 1), stack_arg(c, 2), stack_arg(c, 3), 0, false, true, stack_arg(c, 5));
             ret_stdcall(c, 7, S_OK_VAL);
         });
 
@@ -6089,10 +6390,21 @@ void build_all_vtables() {
             ret_stdcall(c, 7, S_OK_VAL);
         });
         vt[11] = th("D3D9::CheckDeviceMultiSampleType", [](X86Context* c) {
+            uint32_t fmt = stack_arg(c, 3);
             uint32_t ms = stack_arg(c, 5), pq = stack_arg(c, 6);
-            if (pq) mem_w32(pq, 1);
-            // Support NONE (0) cleanly; disable MSAA for initial stability (can enable 2x/4x later)
-            ret_stdcall(c, 7, (ms <= 1) ? S_OK_VAL : D3DERR_NOTAVAILABLE);
+            auto& g = g_d3d();
+            g.init_metal_device();
+            if (ms <= 1) {
+                if (pq) mem_w32(pq, 1);
+                ret_stdcall(c, 7, S_OK_VAL);
+                return;
+            }
+            bool fmt_ok = (fmt != D3DFMT_INTZ && fmt != D3DFMT_NULL &&
+                           fmt != D3DFMT_RAWZ && fmt != D3DFMT_DF16 && fmt != D3DFMT_DF24 &&
+                           !is_compressed_format(fmt));
+            bool supported = fmt_ok && g.dev && [g.dev supportsTextureSampleCount:ms];
+            if (pq) mem_w32(pq, supported ? 1u : 0u);
+            ret_stdcall(c, 7, supported ? S_OK_VAL : D3DERR_NOTAVAILABLE);
         });
         vt[12] = make_stub("D3D9::CheckDepthStencilMatch", 6, S_OK_VAL);
         vt[13] = make_stub("D3D9::CheckDeviceFormatConversion", 5, S_OK_VAL);
@@ -6112,19 +6424,22 @@ void build_all_vtables() {
             g.init_metal_device();
             g.init_default_render_states();
             uint32_t w = 1280, h = 720;
+            uint32_t ms_type = 0;
             if (pp) {
                 uint32_t pw = mem_r32(pp + 0), ph = mem_r32(pp + 4);
                 if (pw > 0 && ph > 0) { w = pw; h = ph; }
+                ms_type = mem_r32(pp + 16);
                 // Write back actual backbuffer dimensions if 0
                 mem_w32(pp + 0, w);
                 mem_w32(pp + 4, h);
                 if (mem_r32(pp + 8) == 0) mem_w32(pp + 8, D3DFMT_A8R8G8B8);
             }
+            uint8_t ms = normalize_sample_count(g.dev, ms_type);
             if (!g.device_va) g.device_va = alloc_com_obj(g.vt_device, 1);
-            g.create_backbuffers(w, h);
+            g.create_backbuffers(w, h, ms);
             if (ppdev) mem_w32(ppdev, g.device_va);
-            std::fprintf(stderr, "[D3D9/Metal] CreateDevice(%ux%u, hwnd=0x%X) -> IDirect3DDevice9 0x%08X\n",
-                         w, h, hwnd, g.device_va);
+            std::fprintf(stderr, "[D3D9/Metal] CreateDevice(%ux%u, MSAA=%ux, hwnd=0x%X) -> IDirect3DDevice9 0x%08X\n",
+                         w, h, g.bb_sample_count, hwnd, g.device_va);
             ret_stdcall(c, 7, S_OK_VAL);
         });
         m.vt_d3d9 = d.create_com_vtable(vt);
