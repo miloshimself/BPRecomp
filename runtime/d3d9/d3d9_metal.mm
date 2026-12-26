@@ -532,6 +532,165 @@ static uint16_t compute_max_const_reg(const bp::d3d9::TranspileResult& tr) {
     return static_cast<uint16_t>(std::min(mx, limit));
 }
 
+struct PrewarmedShader {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool done = false;
+    id<MTLLibrary> lib = nil;
+    id<MTLFunction> fn = nil;
+};
+
+struct PrewarmShaderRegistry {
+    std::mutex mtx;
+    std::unordered_map<uint64_t, std::shared_ptr<PrewarmedShader>> map;
+    std::atomic<bool> started{false};
+};
+
+PrewarmShaderRegistry& g_prewarm_shaders() {
+    static PrewarmShaderRegistry* inst = new PrewarmShaderRegistry();
+    return *inst;
+}
+
+MTLCompileOptions* make_mtl_compile_options(bool is_pixel) {
+    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+    if (!is_pixel) {
+        // Keep bit-exact position invariance + safe math on Vertex Shaders for Z-prepass parity
+        if (@available(macOS 11.0, *)) {
+            opts.preserveInvariance = YES;
+        }
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeSafe;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+        }
+    } else {
+        // Fragment shaders run at full Apple GPU fast-math (FMA, fast rcp/rsqrt) for lower power & heat
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeFast;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+        }
+    }
+    return opts;
+}
+
+void start_shader_cache_prewarm(id<MTLDevice> mtl_dev) {
+    if (!mtl_dev) return;
+    auto& reg = g_prewarm_shaders();
+    if (reg.started.exchange(true)) return;
+    std::string save_root = VFS::instance().save_root();
+    if (save_root.empty()) return;
+    std::string cache_dir = save_root + "/Criterion Games/Burnout Paradise/ShaderCache";
+
+    std::thread([mtl_dev, cache_dir]() {
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        @autoreleasepool {
+            std::error_code ec;
+            if (!std::filesystem::is_directory(cache_dir, ec)) return;
+            // Limit in-flight pre-warm compilations to 4 so Metal's XPC compiler stays
+            // immediately responsive for urgent boot UI shaders on frames #3..#15.
+            struct PrewarmLimiter {
+                std::mutex mtx;
+                std::condition_variable cv;
+                int in_flight = 0;
+            };
+            auto limiter = std::make_shared<PrewarmLimiter>();
+            uint32_t queued = 0;
+            for (const auto& ent : std::filesystem::directory_iterator(cache_dir, ec)) {
+                if (!ent.is_regular_file(ec)) continue;
+                auto fsz = ent.file_size(ec);
+                if (ec || fsz < 40 || fsz > 2u * 1024u * 1024u) continue;
+                FILE* fp = std::fopen(ent.path().c_str(), "rb");
+                if (!fp) continue;
+                std::vector<uint8_t> buf(static_cast<size_t>(fsz));
+                size_t got = std::fread(buf.data(), 1, buf.size(), fp);
+                std::fclose(fp);
+                if (got != buf.size()) continue;
+
+                uint32_t magic = 0, total_sz = 0;
+                uint64_t payload_hash = 0;
+                std::memcpy(&magic, buf.data() + 0, 4);
+                std::memcpy(&total_sz, buf.data() + 12, 4);
+                std::memcpy(&payload_hash, buf.data() + 16, 8);
+                if (magic != BP_SHADER_MAGIC || total_sz != buf.size()) continue;
+
+                size_t pos = 24;
+                auto skip_bytes = [&](size_t n) -> bool {
+                    if (pos + n > total_sz) return false;
+                    pos += n; return true;
+                };
+                auto get_u8 = [&](uint8_t& v) -> bool {
+                    if (pos + 1 > total_sz) return false;
+                    v = buf[pos++]; return true;
+                };
+                auto get_u32 = [&](uint32_t& v) -> bool {
+                    if (pos + 4 > total_sz) return false;
+                    std::memcpy(&v, buf.data() + pos, 4); pos += 4; return true;
+                };
+                auto get_str = [&](std::string& s) -> bool {
+                    uint32_t n = 0; if (!get_u32(n) || pos + n > total_sz) return false;
+                    s.assign(reinterpret_cast<const char*>(buf.data() + pos), n); pos += n; return true;
+                };
+
+                uint8_t b_px = 0, b_dep = 0;
+                if (!get_u8(b_px) || !get_u8(b_dep)) continue;
+                if (!skip_bytes(12 + 16)) continue; // masks + sampler_kinds[16]
+                std::string dbg_lbl, entry_name, msl_src;
+                if (!get_str(dbg_lbl) || !get_str(entry_name) || !get_str(msl_src)) continue;
+                if (entry_name.empty() || msl_src.empty()) continue;
+
+                std::shared_ptr<PrewarmedShader> pw;
+                {
+                    auto& r = g_prewarm_shaders();
+                    std::lock_guard<std::mutex> lk(r.mtx);
+                    if (r.map.count(payload_hash)) continue;
+                    pw = std::make_shared<PrewarmedShader>();
+                    r.map.emplace(payload_hash, pw);
+                }
+
+                {
+                    std::unique_lock<std::mutex> llk(limiter->mtx);
+                    limiter->cv.wait(llk, [&]() { return limiter->in_flight < 4; });
+                    limiter->in_flight++;
+                }
+                @autoreleasepool {
+                    NSString* msl_ns = [NSString stringWithUTF8String:msl_src.c_str()];
+                    MTLCompileOptions* opts = make_mtl_compile_options(b_px != 0);
+                    [mtl_dev newLibraryWithSource:msl_ns options:opts completionHandler:^(id<MTLLibrary> lib, NSError* err) {
+                        (void)err;
+                        id<MTLFunction> fn = nil;
+                        if (lib) {
+                            fn = [lib newFunctionWithName:[NSString stringWithUTF8String:entry_name.c_str()]];
+                        }
+                        {
+                            std::lock_guard<std::mutex> plk(pw->mtx);
+                            pw->lib = lib;
+                            pw->fn = fn;
+                            pw->done = true;
+                        }
+                        pw->cv.notify_all();
+                        {
+                            std::lock_guard<std::mutex> llk(limiter->mtx);
+                            limiter->in_flight--;
+                        }
+                        limiter->cv.notify_one();
+                    }];
+                }
+                queued++;
+            }
+            if (queued > 0) {
+                std::fprintf(stderr, "[D3D9/Metal] Pre-warmed %u unique cached BPH7 shaders on background compiler threads\n", queued);
+            }
+        }
+    }).detach();
+}
+
 struct CompiledShaderObj {
     uint32_t obj_id = 0;
     bool is_pixel = false;
@@ -540,6 +699,7 @@ struct CompiledShaderObj {
     bp::d3d9::TranspileResult tr;
     id<MTLLibrary> mtl_lib = nil;
     id<MTLFunction> mtl_fn = nil;
+    std::shared_ptr<PrewarmedShader> prewarm_ref;
     std::mutex compile_mtx;
     std::condition_variable compile_cv;
     bool compile_done = false;
@@ -549,6 +709,29 @@ struct CompiledShaderObj {
     std::vector<uint32_t> const_name_vas; // Guest strings for D3DXCONSTANT_DESC::Name
 
     id<MTLFunction> wait_mtl_fn() {
+        std::shared_ptr<PrewarmedShader> pw;
+        {
+            std::unique_lock<std::mutex> lk(compile_mtx);
+            if (compile_done) return mtl_fn;
+            pw = prewarm_ref;
+        }
+        if (pw) {
+            id<MTLLibrary> lib = nil;
+            id<MTLFunction> fn = nil;
+            {
+                std::unique_lock<std::mutex> plk(pw->mtx);
+                pw->cv.wait(plk, [&]() { return pw->done; });
+                lib = pw->lib;
+                fn = pw->fn;
+            }
+            std::lock_guard<std::mutex> lk(compile_mtx);
+            mtl_lib = lib;
+            mtl_fn = fn;
+            prewarm_ref.reset();
+            compile_done = true;
+            compile_cv.notify_all();
+            return mtl_fn;
+        }
         std::unique_lock<std::mutex> lk(compile_mtx);
         compile_cv.wait(lk, [&]() { return compile_done; });
         return mtl_fn;
@@ -821,8 +1004,18 @@ struct MetalD3D9 {
     uint32_t device_va = 0;
 
     // Metal core objects
+    std::mutex metal_init_mtx;
+    std::atomic<bool> metal_initialized{false};
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
+    id binary_archive_obj = nil; // id<MTLBinaryArchive> on macOS 11+
+    std::string binary_archive_path;
+    std::mutex archive_mtx;
+    std::atomic<bool> archive_dirty{false};
+    std::atomic<bool> archive_saving{false};
+    std::atomic<uint64_t> archive_last_add_ns{0};
+    std::atomic<uint32_t> archive_hits{0};
+    std::atomic<uint32_t> archive_misses{0};
     SDL_MetalView sdl_metal_view = nullptr;
     CAMetalLayer* metal_layer = nil;
     uint32_t focus_hwnd = 0;
@@ -1355,14 +1548,49 @@ struct MetalD3D9 {
     }
 
     bool init_metal_device() {
-        if (dev != nil) return true;
+        if (metal_initialized.load(std::memory_order_acquire)) return dev != nil;
+        std::lock_guard<std::mutex> ilk(metal_init_mtx);
+        if (metal_initialized.load(std::memory_order_relaxed)) return dev != nil;
         dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
             std::fprintf(stderr, "[D3D9/Metal] WARNING: MTLCreateSystemDefaultDevice() returned nil (headless/sandbox?)\n");
+            metal_initialized.store(true, std::memory_order_release);
             return false;
         }
         queue = [dev newCommandQueue];
         std::fprintf(stderr, "[D3D9/Metal] Initialized Apple Metal GPU: %s\n", [[dev name] UTF8String]);
+
+        // Load or create persistent MTLBinaryArchive so compiled Apple GPU PSO machine code persists across launches
+        if (@available(macOS 11.0, *)) {
+            std::string sr = VFS::instance().save_root();
+            if (!sr.empty()) {
+                binary_archive_path = sr + "/MetalPipelineCache_BPH7.bin";
+                NSError* aerr = nil;
+                id<MTLBinaryArchive> arch = nil;
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(binary_archive_path, ec)) {
+                    MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
+                    ad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:binary_archive_path.c_str()]];
+                    arch = [dev newBinaryArchiveWithDescriptor:ad error:&aerr];
+                    if (arch) {
+                        std::fprintf(stderr, "[D3D9/Metal] Loaded persistent MTLBinaryArchive (%llu KB)\n",
+                                     static_cast<unsigned long long>(std::filesystem::file_size(binary_archive_path, ec) / 1024));
+                    } else {
+                        std::fprintf(stderr, "[D3D9/Metal] Rebuilding stale MTLBinaryArchive (%s)\n",
+                                     aerr ? [[aerr localizedDescription] UTF8String] : "incompatible");
+                    }
+                }
+                if (!arch) {
+                    MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
+                    ad.url = nil;
+                    arch = [dev newBinaryArchiveWithDescriptor:ad error:&aerr];
+                }
+                binary_archive_obj = arch;
+            }
+        }
+
+        // Kick off background pre-compilation of all cached BPH7 shaders immediately
+        start_shader_cache_prewarm(dev);
 
         // Compile built-in blit & fallback shaders
         NSString* builtin_src = @R"MSL(
@@ -1522,7 +1750,101 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             perf_enabled = (pe[0] != '\0' && pe[0] != '0');
             if (perf_enabled) perf_start_window();
         }
+        metal_initialized.store(true, std::memory_order_release);
         return true;
+    }
+
+    id<MTLRenderPipelineState> create_pso_with_archive(MTLRenderPipelineDescriptor* pd, const char* dbg_tag) {
+        if (@available(macOS 11.0, *)) {
+            id<MTLBinaryArchive> arch = (id<MTLBinaryArchive>)binary_archive_obj;
+            if (arch) {
+                NSError* miss_err = nil;
+                id<MTLRenderPipelineState> cached_pso = nil;
+                {
+                    std::lock_guard<std::mutex> alk(archive_mtx);
+                    pd.binaryArchives = @[arch];
+                    cached_pso = [dev newRenderPipelineStateWithDescriptor:pd
+                                                                   options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                                reflection:nil
+                                                                     error:&miss_err];
+                }
+                if (cached_pso) {
+                    archive_hits.fetch_add(1, std::memory_order_relaxed);
+                    return cached_pso;
+                }
+                pd.binaryArchives = nil;
+                NSError* err = nil;
+                id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+                if (!pso && err) {
+                    std::fprintf(stderr, "[D3D9/Metal] PSO creation error (%s): %s\n",
+                                 dbg_tag, [[err localizedDescription] UTF8String]);
+                    return nil;
+                }
+                if (pso) {
+                    archive_misses.fetch_add(1, std::memory_order_relaxed);
+                    NSError* add_err = nil;
+                    std::lock_guard<std::mutex> alk(archive_mtx);
+                    if ([arch addRenderPipelineFunctionsWithDescriptor:pd error:&add_err]) {
+                        archive_dirty.store(true, std::memory_order_release);
+                        archive_last_add_ns.store(perf_now_ns(), std::memory_order_relaxed);
+                    }
+                }
+                return pso;
+            }
+        }
+        NSError* err = nil;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        if (!pso && err) {
+            std::fprintf(stderr, "[D3D9/Metal] PSO creation error (%s): %s\n",
+                         dbg_tag, [[err localizedDescription] UTF8String]);
+        }
+        return pso;
+    }
+
+    void flush_binary_archive(bool async) {
+        if (!binary_archive_obj || binary_archive_path.empty()) return;
+        if (!archive_dirty.load(std::memory_order_acquire)) return;
+        if (archive_saving.exchange(true)) return;
+        archive_dirty.store(false, std::memory_order_release);
+
+        auto do_save = [this]() {
+            @autoreleasepool {
+                if (@available(macOS 11.0, *)) {
+                    id<MTLBinaryArchive> arch = (id<MTLBinaryArchive>)binary_archive_obj;
+                    if (arch) {
+                        std::string tmp_path = binary_archive_path + ".tmp";
+                        NSURL* tmp_url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path.c_str()]];
+                        NSError* err = nil;
+                        bool ok = false;
+                        {
+                            std::lock_guard<std::mutex> alk(archive_mtx);
+                            ok = [arch serializeToURL:tmp_url error:&err];
+                        }
+                        if (ok) {
+                            if (std::rename(tmp_path.c_str(), binary_archive_path.c_str()) == 0) {
+                                std::error_code ec;
+                                auto sz = std::filesystem::file_size(binary_archive_path, ec);
+                                std::fprintf(stderr, "[D3D9/Metal] Saved MTLBinaryArchive (%llu KB, hits=%u, new=%u)\n",
+                                             static_cast<unsigned long long>(sz / 1024),
+                                             archive_hits.load(std::memory_order_relaxed),
+                                             archive_misses.load(std::memory_order_relaxed));
+                            } else {
+                                std::remove(tmp_path.c_str());
+                            }
+                        } else {
+                            std::remove(tmp_path.c_str());
+                        }
+                    }
+                }
+            }
+            archive_saving.store(false, std::memory_order_release);
+        };
+
+        if (async) {
+            std::thread(do_save).detach();
+        } else {
+            do_save();
+        }
     }
 
     uint32_t ring_alloc(const void* data, uint32_t size, __unsafe_unretained id<MTLBuffer>& out_buf) {
@@ -2193,12 +2515,9 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             }
         }
 
-        NSError* err = nil;
-        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
-        if (!pso && err) {
-            std::fprintf(stderr, "[D3D9/Metal] PSO creation error (vs=%u ps=%u): %s\n",
-                         k.vs_id, k.ps_id, [[err localizedDescription] UTF8String]);
-        }
+        char tag[48];
+        std::snprintf(tag, sizeof(tag), "vs=%u ps=%u", k.vs_id, k.ps_id);
+        id<MTLRenderPipelineState> pso = create_pso_with_archive(pd, tag);
         pso_cache[k] = pso;
         return pso;
     }
@@ -2212,8 +2531,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         pd.vertexFunction = blit_vs;
         pd.fragmentFunction = (with_gamma && present_gamma_ps) ? present_gamma_ps : blit_ps;
         pd.colorAttachments[0].pixelFormat = dst_fmt;
-        NSError* err = nil;
-        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        id<MTLRenderPipelineState> pso = create_pso_with_archive(pd, with_gamma ? "present_gamma" : "blit");
         cache[key] = pso;
         return pso;
     }
@@ -2253,8 +2571,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
                 pd.stencilAttachmentPixelFormat = df;
             }
         }
-        NSError* err = nil;
-        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        id<MTLRenderPipelineState> pso = create_pso_with_archive(pd, "clear");
         clear_psos[k] = pso;
         return pso;
     }
@@ -3047,8 +3364,8 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
 };
 
 MetalD3D9& g_d3d() {
-    static MetalD3D9 inst;
-    return inst;
+    static MetalD3D9* inst = new MetalD3D9();
+    return *inst;
 }
 
 // ============================================================================
@@ -3149,31 +3466,7 @@ void kick_async_metal_compile(id<MTLDevice> mtl_dev, std::shared_ptr<CompiledSha
         @autoreleasepool {
             NSString* msl_ns = [NSString stringWithUTF8String:cs->tr.msl_source.c_str()];
             std::string fn_name = cs->tr.entry_msl_name;
-            MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-            if (!cs->is_pixel) {
-                // Keep bit-exact position invariance + safe math on Vertex Shaders for Z-prepass parity
-                if (@available(macOS 11.0, *)) {
-                    opts.preserveInvariance = YES;
-                }
-                if (@available(macOS 15.0, *)) {
-                    opts.mathMode = MTLMathModeSafe;
-                } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                    opts.fastMathEnabled = NO;
-#pragma clang diagnostic pop
-                }
-            } else {
-                // Fragment shaders run at full Apple GPU fast-math (FMA, fast rcp/rsqrt) for lower power & heat
-                if (@available(macOS 15.0, *)) {
-                    opts.mathMode = MTLMathModeFast;
-                } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                    opts.fastMathEnabled = YES;
-#pragma clang diagnostic pop
-                }
-            }
+            MTLCompileOptions* opts = make_mtl_compile_options(cs->is_pixel);
             [mtl_dev newLibraryWithSource:msl_ns options:opts completionHandler:^(id<MTLLibrary> lib, NSError* err) {
                 id<MTLFunction> fn = nil;
                 if (lib) {
@@ -3344,7 +3637,36 @@ uint32_t resolve_shader_from_pfunc(uint32_t pfunc) {
         mtl_dev = g.dev;
     }
 
-    kick_async_metal_compile(mtl_dev, cs, "ShaderCache");
+    std::shared_ptr<PrewarmedShader> pw;
+    {
+        auto& reg = g_prewarm_shaders();
+        std::lock_guard<std::mutex> plk(reg.mtx);
+        auto pit = reg.map.find(payload_hash);
+        if (pit != reg.map.end()) pw = pit->second;
+    }
+    if (pw) {
+        bool already_done = false;
+        id<MTLLibrary> lib = nil;
+        id<MTLFunction> fn = nil;
+        {
+            std::lock_guard<std::mutex> plk(pw->mtx);
+            already_done = pw->done;
+            if (already_done) {
+                lib = pw->lib;
+                fn = pw->fn;
+            }
+        }
+        std::lock_guard<std::mutex> clk(cs->compile_mtx);
+        if (already_done) {
+            cs->mtl_lib = lib;
+            cs->mtl_fn = fn;
+            cs->compile_done = true;
+        } else {
+            cs->prewarm_ref = pw;
+        }
+    } else {
+        kick_async_metal_compile(mtl_dev, cs, "ShaderCache");
+    }
     return cs->obj_id;
 }
 
@@ -4311,6 +4633,11 @@ void build_all_vtables() {
                                 std::fprintf(stderr, "[D3D9/Metal] Captured %s (%ux%u)\n", path, w, h);
                             }
                         }
+                    }
+                    if ((g.frame_count % 60) == 0 &&
+                        g.archive_dirty.load(std::memory_order_relaxed) &&
+                        (g.perf_now_ns() - g.archive_last_add_ns.load(std::memory_order_relaxed)) > 2000000000ULL) {
+                        g.flush_binary_archive(true);
                     }
                     g.draw_count = 0;
                     g.ring_frame = (g.ring_frame + 1) % 3;
@@ -5793,6 +6120,18 @@ void register_current_thread_label(const std::string& label) {
     uint64_t tid = 0;
     pthread_threadid_np(nullptr, &tid);
     register_thread_label_for_tid(tid, label);
+}
+
+void prewarm_d3d9_metal() {
+    std::thread([]() {
+        @autoreleasepool {
+            g_d3d().init_metal_device();
+        }
+    }).detach();
+}
+
+void shutdown_d3d9_metal() {
+    g_d3d().flush_binary_archive(false);
 }
 
 void register_d3d9() {

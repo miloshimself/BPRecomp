@@ -12,6 +12,10 @@ bool try_co_create_webcam_instance(const uint8_t clsid[16],
                                    uint32_t* out_va,
                                    uint32_t* out_hr);
 
+// Pre-warms AVFoundation camera discovery on a background thread at launcher startup
+// so Burnout's boot-time CreateClassEnumerator() completes without blocking.
+void prewarm_webcam_enumeration();
+
 // Stops any active macOS AVFoundation webcam capture sessions cleanly on exit.
 void shutdown_webcam();
 

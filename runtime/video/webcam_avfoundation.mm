@@ -12,11 +12,13 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -300,6 +302,32 @@ std::vector<CameraInfo> enumerate_macos_cameras() {
         }
     }
     return result;
+}
+
+struct WebcamPrewarmState {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool started = false;
+    bool done = false;
+    bool consumed = false;
+    std::vector<CameraInfo> cameras;
+};
+
+WebcamPrewarmState& g_webcam_prewarm() {
+    static WebcamPrewarmState* inst = new WebcamPrewarmState();
+    return *inst;
+}
+
+std::vector<CameraInfo> get_boot_or_fresh_cameras() {
+    auto& st = g_webcam_prewarm();
+    std::unique_lock<std::mutex> lk(st.mtx);
+    if (st.started && !st.consumed) {
+        st.cv.wait(lk, [&]() { return st.done; });
+        st.consumed = true;
+        return st.cameras;
+    }
+    lk.unlock();
+    return enumerate_macos_cameras();
 }
 
 // ============================================================================
@@ -774,7 +802,7 @@ void init_vtables() {
             return;
         }
 
-        auto cams = enumerate_macos_cameras();
+        auto cams = get_boot_or_fresh_cameras();
         std::fprintf(stderr, "[WEBCAM] CreateClassEnumerator(VideoInputDevice): found %zu macOS camera(s)\n", cams.size());
         for (size_t i = 0; i < cams.size(); ++i) {
             std::fprintf(stderr, "  [%zu] '%s' (uid='%s'%s)\n",
@@ -1337,6 +1365,25 @@ bool try_co_create_webcam_instance(const uint8_t clsid[16],
     }
 
     return false;
+}
+
+void prewarm_webcam_enumeration() {
+    auto& st = g_webcam_prewarm();
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        if (st.started) return;
+        st.started = true;
+    }
+    std::thread([]() {
+        auto cams = enumerate_macos_cameras();
+        auto& s = g_webcam_prewarm();
+        {
+            std::lock_guard<std::mutex> lk(s.mtx);
+            s.cameras = std::move(cams);
+            s.done = true;
+        }
+        s.cv.notify_all();
+    }).detach();
 }
 
 void shutdown_webcam() {

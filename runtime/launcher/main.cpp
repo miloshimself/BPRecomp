@@ -168,6 +168,12 @@ int main(int argc, char** argv) {
     bp::win32::VFS::instance().init(game_dir, save_dir);
     bp::win32::VFS::instance().ensure_default_config(desktop.width, desktop.height);
 
+    // 1b. Kick off background pre-warming of Metal GPU + MTLBinaryArchive + BPH7 ShaderCache,
+    //     CoreAudio AudioUnit, and AVFoundation webcam discovery while PE & dispatch initialize.
+    bp::win32::prewarm_d3d9_metal();
+    bp::win32::prewarm_audio();
+    bp::video::prewarm_webcam_enumeration();
+
     // 2. Reserve 4 GiB guest memory & load original BurnoutParadise.exe PE image
     auto& mem = bp::GuestMemory::instance();
     if (!mem.init()) return 1;
@@ -193,6 +199,7 @@ int main(int argc, char** argv) {
     bp::win32::register_audio();
     bp::win32::register_input();
     bp::Dispatch::instance().init();
+    std::atexit(bp::win32::shutdown_d3d9_metal);
     std::atexit(bp::video::shutdown_webcam);
 
     // 4. Create main thread X86Context, stack, and TEB

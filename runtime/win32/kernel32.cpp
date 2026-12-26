@@ -1269,6 +1269,13 @@ void register_kernel32() {
     });
     reg("SleepEx", [adaptive_sleep_zero](X86Context* c) {
         uint32_t ms = stack_arg(c, 0);
+        uint32_t ret_va = mem_r32(c->esp);
+        // CgsFileSystem:p_hdd empty-queue fallback (0x00848DE6) and shutdown poll (0x0084900E)
+        // sleep 15 ms; capping to 1 ms removes I/O wakeup bubbles without raising idle wakeups
+        // (normal idle waits block inside WaitForSingleObject(sem, INFINITE)).
+        if (ms == 15u && (ret_va == 0x00848DE6u || ret_va == 0x0084900Eu)) {
+            ms = 1u;
+        }
         if (ms > 0) usleep(ms * 1000u);
         else adaptive_sleep_zero();
         ret_stdcall(c, 2, 0);

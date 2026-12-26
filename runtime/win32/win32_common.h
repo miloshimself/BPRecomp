@@ -234,7 +234,10 @@ void register_user32_gdi();
 void register_advapi_shell_com();
 void register_winmm_net();
 void register_d3d9();
+void prewarm_d3d9_metal();
+void shutdown_d3d9_metal();
 void register_audio();
+void prewarm_audio();
 void register_input();
 
 struct DisplayModeInfo {

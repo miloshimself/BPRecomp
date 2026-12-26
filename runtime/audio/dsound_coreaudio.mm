@@ -13,6 +13,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -91,6 +92,7 @@ struct DSoundBufferObj {
 struct CoreAudioDSound {
     std::mutex mtx;
     std::mutex list_mtx; // Protects active_list only (never held by Lock/Play/GetCurrentPosition!)
+    std::mutex audio_init_mtx;
     uint32_t vt_ds8 = 0;
     uint32_t vt_buf = 0;
     uint32_t ds8_va = 0;
@@ -102,7 +104,7 @@ struct CoreAudioDSound {
     std::vector<std::shared_ptr<DSoundBufferObj>> active_list;
 
     AudioComponentInstance audio_unit = nullptr;
-    bool audio_running = false;
+    std::atomic<bool> audio_running{false};
     float focus_gain = 1.0f;
     mach_timebase_info_data_t tb{};
 
@@ -244,7 +246,9 @@ struct CoreAudioDSound {
     }
 
     bool init_coreaudio() {
-        if (audio_running) return true;
+        if (audio_running.load(std::memory_order_acquire)) return true;
+        std::lock_guard<std::mutex> ilk(audio_init_mtx);
+        if (audio_running.load(std::memory_order_relaxed)) return true;
         AudioComponentDescription desc{};
         desc.componentType = kAudioUnitType_Output;
         desc.componentSubType = kAudioUnitSubType_DefaultOutput;
@@ -278,13 +282,13 @@ struct CoreAudioDSound {
             std::fprintf(stderr, "[DSOUND/CoreAudio] AudioUnit unavailable (using virtual clock fallback)\n");
             return false;
         }
-        audio_running = true;
+        audio_running.store(true, std::memory_order_release);
         std::fprintf(stderr, "[DSOUND/CoreAudio] CoreAudio 48kHz Stereo output started\n");
         return true;
     }
 
     void advance_virtual_cursor_if_needed(const std::shared_ptr<DSoundBufferObj>& b) {
-        if (audio_running || !b->playing.load(std::memory_order_relaxed)) return;
+        if (audio_running.load(std::memory_order_relaxed) || !b->playing.load(std::memory_order_relaxed)) return;
         uint64_t t = now_ns();
         if (b->last_clock_ns == 0) { b->last_clock_ns = t; return; }
         double dt = static_cast<double>(t - b->last_clock_ns) * 1e-9;
@@ -313,8 +317,8 @@ struct CoreAudioDSound {
 };
 
 CoreAudioDSound& g_ds() {
-    static CoreAudioDSound inst;
-    return inst;
+    static CoreAudioDSound* inst = new CoreAudioDSound();
+    return *inst;
 }
 
 uint32_t alloc_com(uint32_t vt, uint32_t id) {
@@ -623,14 +627,20 @@ void build_dsound_vtables() {
 
 }  // namespace
 
+void prewarm_audio() {
+    std::thread([]() {
+        g_ds().init_coreaudio();
+    }).detach();
+}
+
 void register_audio() {
     auto& d = Dispatch::instance();
     auto create_ds = [](X86Context* c) {
         uint32_t ppds = stack_arg(c, 1);
         build_dsound_vtables();
         auto& g = g_ds();
-        std::lock_guard<std::mutex> lk(g.mtx);
         g.init_coreaudio();
+        std::lock_guard<std::mutex> lk(g.mtx);
         if (!g.ds8_va) g.ds8_va = alloc_com(g.vt_ds8, 1);
         if (ppds) mem_w32(ppds, g.ds8_va);
         std::fprintf(stderr, "[DSOUND/CoreAudio] DirectSoundCreate(8) -> 0x%08X\n", g.ds8_va);

@@ -67,6 +67,16 @@ void VFS::init(const std::string& game_root, const std::string& save_root) {
                 }
             }
         }
+        // Also remove stale Metal binary pipeline archives when shader transpiler format changes
+        if (fs::is_directory(save_root_, ec)) {
+            for (const auto& ent : fs::directory_iterator(save_root_, ec)) {
+                if (!ent.is_regular_file(ec)) continue;
+                std::string fn = ent.path().filename().string();
+                if (fn.rfind("MetalPipelineCache_", 0) == 0) {
+                    fs::remove(ent.path(), ec);
+                }
+            }
+        }
         std::ofstream omf(marker, std::ios::trunc);
         if (omf) omf << kShaderCacheVersion << "\n";
     }
