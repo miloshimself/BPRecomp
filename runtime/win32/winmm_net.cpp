@@ -352,6 +352,22 @@ void register_winmm_net() {
     });
     // Offline-fast DNS for defunct EA/Massive servers, unless overridden in /etc/hosts
     // (community revival servers) or BP_ALLOW_EA_DNS=1.
+    auto net_log_enabled = []() -> bool {
+        static int cached = -1;
+        if (cached < 0) {
+            const char* e = std::getenv("BP_NET_LOG");
+            cached = (e && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+        }
+        return cached != 0;
+    };
+    auto net_ms = []() -> uint64_t {
+        static uint64_t t0 = 0;
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+        if (t0 == 0) t0 = now;
+        return now - t0;
+    };
     auto is_defunct_ea_host = [](const std::string& host) -> bool {
         if (const char* env = std::getenv("BP_ALLOW_EA_DNS")) {
             if (env[0] != '\0' && env[0] != '0') return false;
@@ -361,12 +377,17 @@ void register_winmm_net() {
         if (is_host_in_etc_hosts(h)) return false;
         return h.find("ea.com") != std::string::npos ||
                h.find("massiveincorporated.com") != std::string::npos ||
+               h.find("madserver.net") != std::string::npos ||
                h.find("criteriongames.com") != std::string::npos ||
                h.find("gamespy.com") != std::string::npos;
     };
 
-    ws("Ordinal_52", [is_defunct_ea_host](X86Context* c) { // gethostbyname (thread-safe via getaddrinfo)
+    ws("Ordinal_52", [is_defunct_ea_host, net_log_enabled, net_ms](X86Context* c) { // gethostbyname (thread-safe via getaddrinfo)
         std::string host = read_guest_cstr(stack_arg(c, 0));
+        if (net_log_enabled()) {
+            std::fprintf(stderr, "[NET +%llums] gethostbyname('%s') defunct=%d\n",
+                         static_cast<unsigned long long>(net_ms()), host.c_str(), is_defunct_ea_host(host) ? 1 : 0);
+        }
         if (host.empty() || is_defunct_ea_host(host)) {
             g_wsa_last_error = 11001; // WSAHOST_NOT_FOUND
             ret_stdcall(c, 1, 0);
@@ -414,11 +435,15 @@ void register_winmm_net() {
         mem_w32(tl_he_va + 12, list_va);
         ret_stdcall(c, 1, tl_he_va);
     });
-    ws("getaddrinfo", [is_defunct_ea_host](X86Context* c) {
+    ws("getaddrinfo", [is_defunct_ea_host, net_log_enabled, net_ms](X86Context* c) {
         std::string node = read_guest_cstr(stack_arg(c, 0));
         std::string svc = read_guest_cstr(stack_arg(c, 1));
         uint32_t out_va = stack_arg(c, 3);
         if (out_va) mem_w32(out_va, 0);
+        if (net_log_enabled()) {
+            std::fprintf(stderr, "[NET +%llums] getaddrinfo('%s', '%s') defunct=%d\n",
+                         static_cast<unsigned long long>(net_ms()), node.c_str(), svc.c_str(), is_defunct_ea_host(node) ? 1 : 0);
+        }
         if (is_defunct_ea_host(node)) { ret_stdcall(c, 4, 11001); return; }
         struct addrinfo hints{}, *res = nullptr;
         hints.ai_family = AF_INET;
@@ -477,7 +502,7 @@ void register_winmm_net() {
         if (r < 0) { g_wsa_last_error = map_errno_to_wsa(errno); ret_stdcall(c, 3, 0xFFFFFFFFu); return; }
         ret_stdcall(c, 3, 0);
     });
-    ws("Ordinal_4", [](X86Context* c) { // connect
+    ws("Ordinal_4", [net_log_enabled, net_ms](X86Context* c) { // connect
         int fd = static_cast<int>(stack_arg(c, 0));
         uint32_t sa_va = stack_arg(c, 1);
         if (!sa_va) { g_wsa_last_error = 10061; ret_stdcall(c, 3, 0xFFFFFFFFu); return; }
@@ -486,6 +511,11 @@ void register_winmm_net() {
         sin.sin_family = AF_INET;
         std::memcpy(&sin.sin_port, g_mem + sa_va + 2, 2);
         std::memcpy(&sin.sin_addr, g_mem + sa_va + 4, 4);
+        if (net_log_enabled()) {
+            uint8_t ip[4]; std::memcpy(ip, &sin.sin_addr, 4);
+            std::fprintf(stderr, "[NET +%llums] connect(fd=%d, %u.%u.%u.%u:%u)\n",
+                         static_cast<unsigned long long>(net_ms()), fd, ip[0], ip[1], ip[2], ip[3], ntohs(sin.sin_port));
+        }
         int r = ::connect(fd, reinterpret_cast<struct sockaddr*>(&sin), sizeof(sin));
         if (r < 0) {
             int e = errno;

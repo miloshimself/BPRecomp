@@ -1270,6 +1270,14 @@ void register_kernel32() {
     reg("SleepEx", [adaptive_sleep_zero](X86Context* c) {
         uint32_t ms = stack_arg(c, 0);
         uint32_t ret_va = mem_r32(c->esp);
+        // CgsFileSystem::ReadComplete (func_008468B0 -> 0x00846901) enforces an artificial 2008-era
+        // HDD/DVD bandwidth cap (~30 MB/s, sleeping ~33 ms per 1 MiB read chunk) that stalls boot
+        // loading and delays TRK_UNIT world streaming while driving. Bypassing it matches unlimited
+        // NVMe storage bandwidth (identical to when the rate cap field at esi+0x13C is 0).
+        if (ret_va == 0x00846901u) {
+            ret_stdcall(c, 2, 0);
+            return;
+        }
         // CgsFileSystem:p_hdd empty-queue fallback (0x00848DE6) and shutdown poll (0x0084900E)
         // sleep 15 ms; capping to 1 ms removes I/O wakeup bubbles without raising idle wakeups
         // (normal idle waits block inside WaitForSingleObject(sem, INFINITE)).

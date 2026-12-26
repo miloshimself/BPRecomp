@@ -296,9 +296,10 @@ static bool save_mtl_texture_png(id<MTLDevice> dev, id<MTLCommandQueue> queue,
     if (!dev || !queue || !tex) return false;
     MTLPixelFormat pf = tex.pixelFormat;
     uint32_t bpp = 0;
+    bool is_depth32 = (pf == MTLPixelFormatDepth32Float_Stencil8 || pf == MTLPixelFormatDepth32Float);
     if (pf == MTLPixelFormatBGRA8Unorm || pf == MTLPixelFormatBGRA8Unorm_sRGB ||
         pf == MTLPixelFormatRGBA8Unorm || pf == MTLPixelFormatRGBA8Unorm_sRGB ||
-        pf == MTLPixelFormatR32Float) bpp = 4;
+        pf == MTLPixelFormatR32Float || is_depth32) bpp = 4;
     else if (pf == MTLPixelFormatRGBA16Float) bpp = 8;
     else if (pf == MTLPixelFormatRG16Float) bpp = 4;
     else if (pf == MTLPixelFormatR16Float) bpp = 2;
@@ -312,10 +313,12 @@ static bool save_mtl_texture_png(id<MTLDevice> dev, id<MTLCommandQueue> queue,
     if (!rb) return false;
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    MTLBlitOption bopt = (pf == MTLPixelFormatDepth32Float_Stencil8) ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
     [bl copyFromTexture:tex sourceSlice:slice sourceLevel:level
            sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
                toBuffer:rb destinationOffset:0
-      destinationBytesPerRow:bpr destinationBytesPerImage:(bpr * h)];
+      destinationBytesPerRow:bpr destinationBytesPerImage:(bpr * h)
+                options:bopt];
     [bl endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -365,7 +368,7 @@ static bool save_mtl_texture_png(id<MTLDevice> dev, id<MTLCommandQueue> queue,
             rgba[i * 4 + 0] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = v;
             rgba[i * 4 + 3] = 255;
         }
-    } else if (pf == MTLPixelFormatR32Float) {
+    } else if (pf == MTLPixelFormatR32Float || is_depth32) {
         const float* fp = reinterpret_cast<const float*>(src);
         for (size_t i = 0; i < npix; ++i) {
             uint8_t v = f_to_u8(fp[i]);
@@ -800,6 +803,7 @@ struct TextureObj {
     bool is_depth = false;
     bool needs_swizzle_view = false; // True when RT texture needs deferred D3D swizzle on sampling
     std::atomic<bool> bound_in_flight{false};
+    std::atomic<uint32_t> uploaded_mip_mask{0u};
     id<MTLTexture> mtl_tex = nil;
     id<MTLTexture> srgb_view = nil;        // Lazy sRGB view for D3DRS_SRGBWRITEENABLE / linear-swizzle sampling
     id<MTLTexture> sample_view = nil;      // Lazy swizzled view for RT/INTZ sampling
@@ -3066,6 +3070,12 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
                                 bytesPerImage:region_bpi];
                 }
             }
+            if (level < 32u) {
+                t->uploaded_mip_mask.fetch_or(1u << level, std::memory_order_relaxed);
+            }
+            if (autogen_mips && t->levels > 1 && t->levels <= 32u) {
+                t->uploaded_mip_mask.fetch_or((1u << t->levels) - 1u, std::memory_order_relaxed);
+            }
         }
 
         if (use_gpu_blit || autogen_mips) {
@@ -3153,9 +3163,13 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             return;
         }
         auto s0 = get_surface(cur_rt_va[0]);
-        if (!s0 || !textures.count(s0->tex_id)) { inspect_draws_in_pass = 0; return; }
-        auto t0 = textures[s0->tex_id];
-        if (!t0 || !t0->mtl_tex || t0->is_null_rt || t0->is_depth) { inspect_draws_in_pass = 0; return; }
+        auto t0 = (s0 && textures.count(s0->tex_id)) ? textures[s0->tex_id] : nullptr;
+        auto ds = get_surface(cur_ds_va);
+        auto dt = (ds && textures.count(ds->tex_id)) ? textures[ds->tex_id] : nullptr;
+        bool use_ds = (!t0 || !t0->mtl_tex || t0->is_null_rt || t0->is_depth);
+        auto snap_s = use_ds ? ds : s0;
+        auto snap_t = use_ds ? dt : t0;
+        if (!snap_s || !snap_t || !snap_t->mtl_tex) { inspect_draws_in_pass = 0; return; }
         end_render_pass();
         if (cmd_buf) {
             [cmd_buf commit];
@@ -3164,9 +3178,10 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         }
         char fname[256];
         std::snprintf(fname, sizeof(fname), "pass_%02u_%s_tex%u_%ux%u_%s.png",
-                      inspect_pass_idx, tag, t0->obj_id, s0->width, s0->height, d3d_fmt_name(t0->d3d_fmt));
+                      inspect_pass_idx, use_ds ? "ds" : tag, snap_t->obj_id,
+                      snap_s->width, snap_s->height, d3d_fmt_name(snap_t->d3d_fmt));
         std::string full_path = inspect_dir + "/" + fname;
-        bool saved = save_mtl_texture_png(dev, queue, t0->mtl_tex, s0->slice, s0->level, full_path);
+        bool saved = save_mtl_texture_png(dev, queue, snap_t->mtl_tex, snap_s->slice, snap_s->level, full_path);
         std::fprintf(inspect_fp, "  >> [SNAPSHOT #%02u] %s (%u draws in pass, saved=%d)\n",
                      inspect_pass_idx, fname, inspect_draws_in_pass, saved ? 1 : 0);
         inspect_pass_idx++;
@@ -3210,11 +3225,21 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
                      dt ? "DS" : "-", dt ? dt->obj_id : 0u, ds ? ds->width : 0u, ds ? ds->height : 0u,
                      dt ? d3d_fmt_name(dt->d3d_fmt) : "NONE",
                      vp.x, vp.y, vp.w, vp.h);
+        float db_v = 0.0f, sb_v = 0.0f;
+        std::memcpy(&db_v, &rs[195], 4);
+        std::memcpy(&sb_v, &rs[175], 4);
         std::fprintf(inspect_fp,
-                     "      VS=#%u %s | PS=#%u %s | Z=%u/%u/%u BLEND=%u(%u,%u) CULL=%u AT=%u/%u SRGB=%u PSIZE=%.2f\n",
+                     "      VS=#%u %s | PS=#%u %s | Z=%u/%u/%u BLEND=%u(%u,%u) CULL=%u AT=%u/%u SRGB=%u PSIZE=%.2f DB=%.6f SB=%.3f\n",
                      vs_c ? vs_c->obj_id : 0u, vs_c ? vs_c->debug_label.c_str() : "<FALLBACK_VS>",
                      ps_c ? ps_c->obj_id : 0u, ps_c ? ps_c->debug_label.c_str() : "<FALLBACK_PS>",
-                     rs[7], rs[14], rs[23], rs[27], rs[19], rs[20], rs[22], rs[15], rs[24] & 0xFFu, rs[194], ps_val);
+                     rs[7], rs[14], rs[23], rs[27], rs[19], rs[20], rs[22], rs[15], rs[24] & 0xFFu, rs[194], ps_val, db_v, sb_v);
+        if (ps_c && ps_c->debug_label.find("shadowMapSamplerHighDetail") != std::string::npos &&
+            ps_c->debug_label.find("detailMapSampler") != std::string::npos) {
+            std::fprintf(inspect_fp,
+                         "      CSM: c0=(%.3f, %.3f, %.3f, %.3f) c1=(%.3f, %.3f, %.3f, %.3f)\n",
+                         ps_const_f[0], ps_const_f[1], ps_const_f[2], ps_const_f[3],
+                         ps_const_f[4], ps_const_f[5], ps_const_f[6], ps_const_f[7]);
+        }
 
         // Automated anomaly checks
         if (!vs_c || !ps_c || !vs_c->wait_mtl_fn() || !ps_c->wait_mtl_fn()) {
@@ -3251,17 +3276,28 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             uint32_t mip_f = ss[s][7];
             uint32_t max_mip = ss[s][9];
             uint32_t aniso = std::clamp<uint32_t>(ss[s][10], 1u, 16u);
+            uint32_t up_mask = tex ? tex->uploaded_mip_mask.load(std::memory_order_relaxed) : 0u;
             std::fprintf(inspect_fp,
-                         "      s%d: %s tex#%u %ux%ux%u mips=%u %s addr=(%s,%s,%s) filt=(%s,%s,%s) aniso=%u maxmip=%u bias=%.2f\n",
+                         "      s%d: %s tex#%u %ux%ux%u mips=%u(up=0x%X) %s addr=(%s,%s,%s) filt=(%s,%s,%s) aniso=%u maxmip=%u bias=%.2f\n",
                          s, unbound ? "UNBOUND!" : (tex->is_depth ? "DEPTH" : "TEX"),
                          tex ? tex->obj_id : 0u,
                          tex ? tex->width : 0u, tex ? tex->height : 0u, tex ? tex->depth : 0u,
-                         tex ? tex->levels : 0u, tex ? d3d_fmt_name(tex->d3d_fmt) : "NONE",
+                         tex ? tex->levels : 0u, up_mask, tex ? d3d_fmt_name(tex->d3d_fmt) : "NONE",
                          d3d_addr_name(ss[s][1] ? ss[s][1] : 1u),
                          d3d_addr_name(ss[s][2] ? ss[s][2] : 1u),
                          d3d_addr_name(ss[s][3] ? ss[s][3] : 1u),
                          d3d_filt_name(mag_f), d3d_filt_name(min_f), d3d_filt_name(mip_f),
                          aniso, max_mip, lb);
+            if (!unbound && !tex->is_depth && !(tex->usage & 1u) && tex->levels > 1 && tex->levels <= 16u) {
+                uint32_t expect = (1u << tex->levels) - 1u;
+                if ((up_mask & expect) != expect) {
+                    inspect_record_anomaly("PARTIAL_MIP_UPLOAD",
+                                           "draw #" + std::to_string(d_idx) + " s" + std::to_string(s) +
+                                           " tex#" + std::to_string(tex->obj_id) + " mips=" + std::to_string(tex->levels) +
+                                           " up_mask=" + std::to_string(up_mask) +
+                                           " ps=" + (ps_c ? ps_c->debug_label : "null"));
+                }
+            }
             if (unbound) {
                 inspect_record_anomaly("UNBOUND_SAMPLER",
                                        "draw #" + std::to_string(d_idx) + " s" + std::to_string(s) +
@@ -3394,9 +3430,9 @@ void write_d3dcaps9(uint32_t dst_va) {
     w32(52,  0x000000FFu);// AlphaCmpCaps (ALL)
     w32(56,  0x00084208u);// ShadeCaps
     w32(60,  0x0001EC7Fu);// TextureCaps (PERSPECTIVE | ALPHA | CUBEMAP | VOLUMEMAP | MIPMAP | MIPCUBEMAP | MIPVOLUMEMAP | NONPOW2CONDITIONAL)
-    w32(64,  0x03030700u);// TextureFilterCaps
-    w32(68,  0x03030700u);// CubeTextureFilterCaps
-    w32(72,  0x03030700u);// VolumeTextureFilterCaps
+    w32(64,  0x07030700u);// TextureFilterCaps (+ MAGFANISOTROPIC)
+    w32(68,  0x07030700u);// CubeTextureFilterCaps
+    w32(72,  0x07030700u);// VolumeTextureFilterCaps
     w32(76,  0x0000003Fu);// TextureAddressCaps
     w32(80,  0x0000003Fu);// VolumeTextureAddressCaps
     w32(84,  0x0000001Fu);// LineCaps
@@ -4985,6 +5021,7 @@ void build_all_vtables() {
                                        sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(cw, ch, cd)
                                           toTexture:dt->mtl_tex destinationSlice:sl destinationLevel:lv
                                   destinationOrigin:MTLOriginMake(0, 0, 0)];
+                                if (lv < 32u) dt->uploaded_mip_mask.fetch_or(1u << lv, std::memory_order_relaxed);
                             }
                         }
                     }
@@ -5235,6 +5272,7 @@ void build_all_vtables() {
             uint32_t ds = stack_arg(c, 1);
             auto& g = g_d3d(); std::lock_guard<std::mutex> lk(g.mtx);
             if (g.cur_ds_va != ds) {
+                if (g.inspect_active) g.inspect_snapshot_rt0("ds");
                 g.end_render_pass();
                 g.cur_ds_va = ds;
                 g.cur_ds_is_d16 = false;
