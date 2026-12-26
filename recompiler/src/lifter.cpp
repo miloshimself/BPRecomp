@@ -288,7 +288,7 @@ std::string Lifter::lift_function(const FunctionInfo& fn) {
         bool has_cmpxchg8b  = has("atomic_cmpxchg8b(");
         bool has_rdtsc      = has("alu_rdtsc(");
         bool has_eflags_pk  = has("bp_pack_eflags(") || has("bp_unpack_eflags(");
-        bool has_fpu        = has("fpu_") || has("ctx->st[");
+        bool has_fpu        = has("fpu_") || has("ctx->st[") || has("ctx->fpu_");
         bool has_arith_fl   = has_eflags_pk || has_cmpxchg32 || has_cmpxchg8b ||
                               has("alu_") || has("flags_logic") || has("sse_comis(") || has("fpu_cmpi(") ||
                               has("ctx->cf") || has("ctx->pf") || has("ctx->af") ||

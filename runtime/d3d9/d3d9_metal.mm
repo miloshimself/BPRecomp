@@ -1229,6 +1229,7 @@ struct MetalD3D9 {
     id<MTLTexture> dummy_texcube = nil;
     id<MTLTexture> dummy_tex3d = nil;
     id<MTLTexture> gamma_lut_tex = nil;
+    bool supports_float32_filtering = false;
     uint16_t gamma_ramp[3][256] = {};
     bool gamma_ramp_custom = false;
     id<MTLSamplerState> linear_sampler = nil;
@@ -1775,6 +1776,11 @@ struct MetalD3D9 {
             std::fprintf(stderr, "[D3D9/Metal] WARNING: MTLCreateSystemDefaultDevice() returned nil (headless/sandbox?)\n");
             metal_initialized.store(true, std::memory_order_release);
             return false;
+        }
+        if (@available(macOS 11.0, *)) {
+            supports_float32_filtering = [dev supports32BitFloatFiltering] ? true : false;
+        } else {
+            supports_float32_filtering = false;
         }
         queue = [dev newCommandQueue];
         std::fprintf(stderr, "[D3D9/Metal] Initialized Apple Metal GPU: %s\n", [[dev name] UTF8String]);
@@ -3023,7 +3029,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
         id<MTLRenderPipelineState> pso = get_blit_pso(dst.pixelFormat, use_gamma, static_cast<uint32_t>(dst.sampleCount));
         if (!benc || !pso) { if (benc) [benc endEncoding]; return; }
 
-        bool src_unfilterable = is_mtl_float32_format(src_view.pixelFormat) ||
+        bool src_unfilterable = (!supports_float32_filtering && is_mtl_float32_format(src_view.pixelFormat)) ||
                                 src_view.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ||
                                 src_view.pixelFormat == MTLPixelFormatDepth32Float ||
                                 src_view.pixelFormat == MTLPixelFormatDepth16Unorm;
@@ -3242,7 +3248,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
                 enc_ps_tex[s] = mt;
                 perf_win_tex_binds++;
             }
-            bool force_nearest = is_depth_tex || (mt && is_mtl_float32_format(mt.pixelFormat));
+            bool force_nearest = is_depth_tex || (!supports_float32_filtering && mt && is_mtl_float32_format(mt.pixelFormat));
             int di = force_nearest ? 1 : 0;
             if (smp_dirty_mask & (1u << s)) {
                 cached_smp[s][0] = nil;
@@ -3266,7 +3272,7 @@ fragment float4 fallback_ps(FallbackOut in [[stage_in]]) {
             vsmask &= (vsmask - 1u);
             const auto& t = cur_tex_obj[s];
             __unsafe_unretained id<MTLTexture> mt = (t && t->mtl_tex) ? get_sample_texture(t, false) : dummy_tex2d;
-            bool vs_fn = (mt && is_mtl_float32_format(mt.pixelFormat));
+            bool vs_fn = (!supports_float32_filtering && mt && is_mtl_float32_format(mt.pixelFormat));
             [enc setVertexTexture:mt atIndex:s];
             [enc setVertexSamplerState:get_sampler_state(s, vs_fn) atIndex:s];
         }
@@ -5893,7 +5899,11 @@ void build_all_vtables() {
             auto& g = g_d3d(); std::lock_guard<std::mutex> lk(g.mtx);
             if (pp && idx < 4) {
                 mem_w32(pp, g.cur_rt_va[idx]);
-                if (auto s = g.get_surface(g.cur_rt_va[idx])) s->ref_count++;
+                if (auto s = g.get_surface(g.cur_rt_va[idx])) {
+                    s->ref_count++;
+                    auto tit = g.textures.find(s->tex_id);
+                    if (tit != g.textures.end() && tit->second->kind != 3) tit->second->ref_count++;
+                }
             }
             ret_stdcall(c, 3, (idx < 4 && g.cur_rt_va[idx]) ? S_OK_VAL : D3DERR_NOTFOUND);
         });
@@ -5921,7 +5931,11 @@ void build_all_vtables() {
             auto& g = g_d3d(); std::lock_guard<std::mutex> lk(g.mtx);
             if (pp) {
                 mem_w32(pp, g.cur_ds_va);
-                if (auto s = g.get_surface(g.cur_ds_va)) s->ref_count++;
+                if (auto s = g.get_surface(g.cur_ds_va)) {
+                    s->ref_count++;
+                    auto tit = g.textures.find(s->tex_id);
+                    if (tit != g.textures.end() && tit->second->kind != 3) tit->second->ref_count++;
+                }
             }
             ret_stdcall(c, 2, g.cur_ds_va ? S_OK_VAL : D3DERR_NOTFOUND);
         });
@@ -6150,7 +6164,11 @@ void build_all_vtables() {
         vt[63] = make_stub("Dev::GetClipStatus", 2, S_OK_VAL);
         vt[64] = th("Dev::GetTexture", [](X86Context* c) {
             uint32_t st = stack_arg(c, 1), pp = stack_arg(c, 2);
-            if (pp && st < 16) mem_w32(pp, g_d3d().cur_tex_va[st]);
+            auto& g = g_d3d(); std::lock_guard<std::mutex> lk(g.mtx);
+            if (pp && st < 16) {
+                mem_w32(pp, g.cur_tex_va[st]);
+                if (g.cur_tex_obj[st]) g.cur_tex_obj[st]->ref_count++;
+            }
             ret_stdcall(c, 3, S_OK_VAL);
         });
         vt[65] = th("Dev::SetTexture", [](X86Context* c) {
@@ -6407,7 +6425,12 @@ void build_all_vtables() {
             ret_stdcall(c, 2, S_OK_VAL);
         });
         vt[88] = th("Dev::GetVertexDeclaration", [](X86Context* c) {
-            uint32_t pp = stack_arg(c, 1); if (pp) mem_w32(pp, g_d3d().cur_vdecl_va);
+            uint32_t pp = stack_arg(c, 1);
+            auto& g = g_d3d(); std::lock_guard<std::mutex> lk(g.mtx);
+            if (pp) {
+                mem_w32(pp, g.cur_vdecl_va);
+                if (g.cur_vdecl_obj) g.cur_vdecl_obj->ref_count++;
+            }
             ret_stdcall(c, 2, S_OK_VAL);
         });
         vt[89] = th("Dev::SetFVF", [](X86Context* c) {
@@ -6464,7 +6487,15 @@ void build_all_vtables() {
             ret_stdcall(c, 2, S_OK_VAL);
         });
         vt[93] = th("Dev::GetVertexShader", [](X86Context* c) {
-            uint32_t pp = stack_arg(c, 1); if (pp) mem_w32(pp, g_d3d().cur_vs_va);
+            uint32_t pp = stack_arg(c, 1);
+            auto& g = g_d3d(); std::lock_guard<std::mutex> lk(g.mtx);
+            if (pp) {
+                mem_w32(pp, g.cur_vs_va);
+                if (g.cur_vs_va) {
+                    if (auto it = g.shader_handles.find(get_com_id(g.cur_vs_va)); it != g.shader_handles.end())
+                        it->second->ref_count++;
+                }
+            }
             ret_stdcall(c, 2, S_OK_VAL);
         });
         vt[94] = th("Dev::SetVertexShaderConstantF", [](X86Context* c) {
@@ -6528,10 +6559,18 @@ void build_all_vtables() {
         });
         vt[101] = th("Dev::GetStreamSource", [](X86Context* c) {
             uint32_t s = stack_arg(c, 1), ppvb = stack_arg(c, 2), poff = stack_arg(c, 3), pst = stack_arg(c, 4);
+            auto& g = g_d3d(); std::lock_guard<std::mutex> lk(g.mtx);
             if (s < 8) {
-                if (ppvb) mem_w32(ppvb, g_d3d().streams[s].vb_va);
-                if (poff) mem_w32(poff, g_d3d().streams[s].offset);
-                if (pst)  mem_w32(pst,  g_d3d().streams[s].stride);
+                uint32_t vb = g.streams[s].vb_va;
+                if (ppvb) {
+                    mem_w32(ppvb, vb);
+                    if (vb) {
+                        if (auto it = g.buffers.find(get_com_id(vb)); it != g.buffers.end())
+                            it->second->ref_count++;
+                    }
+                }
+                if (poff) mem_w32(poff, g.streams[s].offset);
+                if (pst)  mem_w32(pst,  g.streams[s].stride);
             }
             ret_stdcall(c, 5, S_OK_VAL);
         });
@@ -6563,7 +6602,12 @@ void build_all_vtables() {
             ret_stdcall(c, 2, S_OK_VAL);
         });
         vt[105] = th("Dev::GetIndices", [](X86Context* c) {
-            uint32_t pp = stack_arg(c, 1); if (pp) mem_w32(pp, g_d3d().cur_ib_va);
+            uint32_t pp = stack_arg(c, 1);
+            auto& g = g_d3d(); std::lock_guard<std::mutex> lk(g.mtx);
+            if (pp) {
+                mem_w32(pp, g.cur_ib_va);
+                if (g.cur_ib_obj) g.cur_ib_obj->ref_count++;
+            }
             ret_stdcall(c, 2, S_OK_VAL);
         });
 
@@ -6604,7 +6648,15 @@ void build_all_vtables() {
             ret_stdcall(c, 2, S_OK_VAL);
         });
         vt[108] = th("Dev::GetPixelShader", [](X86Context* c) {
-            uint32_t pp = stack_arg(c, 1); if (pp) mem_w32(pp, g_d3d().cur_ps_va);
+            uint32_t pp = stack_arg(c, 1);
+            auto& g = g_d3d(); std::lock_guard<std::mutex> lk(g.mtx);
+            if (pp) {
+                mem_w32(pp, g.cur_ps_va);
+                if (g.cur_ps_va) {
+                    if (auto it = g.shader_handles.find(get_com_id(g.cur_ps_va)); it != g.shader_handles.end())
+                        it->second->ref_count++;
+                }
+            }
             ret_stdcall(c, 2, S_OK_VAL);
         });
         vt[109] = th("Dev::SetPixelShaderConstantF", [](X86Context* c) {
