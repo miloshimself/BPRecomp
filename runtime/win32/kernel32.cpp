@@ -382,6 +382,51 @@ std::mutex g_tid_name_mtx;
 std::unordered_map<uint32_t, uint64_t> g_guest_tid_to_mach;
 std::unordered_map<uint32_t, std::string> g_guest_tid_names;
 
+// Variant-independent PE addresses resolved once at startup from loaded .text byte signatures.
+// If any signature fails to match uniquely, its address stays 0 (safely disabling that fast-path).
+uint32_t g_va_threadstartex           = 0u;
+uint32_t g_va_eathread_proc_1         = 0u;
+uint32_t g_va_eathread_proc_2         = 0u;
+uint32_t g_va_jobthread_wait_ret      = 0u;
+uint32_t g_va_frame_limiter_qpc_ret   = 0u;
+uint32_t g_va_autosave_tick_ret       = 0u;
+uint32_t g_va_loadthread_tick_ret     = 0u;
+uint32_t g_va_read_complete_sleep_ret = 0u;
+uint32_t g_va_hdd_empty_sleep_ret     = 0u;
+uint32_t g_va_hdd_shutdown_sleep_ret  = 0u;
+
+void resolve_kernel32_pe_hooks() {
+    const auto& mem = GuestMemory::instance();
+    g_va_threadstartex = mem.find_text_pattern_unique(
+        "56 E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 50 E8 ?? ?? ?? ?? 85 C0 75 2B "
+        "8B 74 24 08 56 E8 ?? ?? ?? ?? 50 E8 ?? ?? ?? ?? 85 C0 75 0D");
+    auto ea_procs = mem.find_text_pattern_all(
+        "55 8B EC 6A FF 68 ?? ?? ?? ?? 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 "
+        "64 89 25 00 00 00 00 83 EC 28 53 56 57 89 65 E8 8B 75 08 8B 5E 10 89 5D DC");
+    if (ea_procs.size() == 2u) {
+        g_va_eathread_proc_1 = ea_procs[0];
+        g_va_eathread_proc_2 = ea_procs[1];
+    }
+    g_va_jobthread_wait_ret = mem.find_text_pattern_unique(
+        "8B 4E 04 8B 11 8B 42 54 FF D0 8B 4E 28 50 51 FF D7 80 7E 09 00 74 D7 5F 33 C0 5E C2 04 00", 17);
+    g_va_frame_limiter_qpc_ret = mem.find_text_pattern_unique(
+        "2B 46 08 1B 4E 0C 3B 4E 2C 7F 32 7C 05 3B 46 28 73 2B "
+        "8D 4C 24 10 51 FF D3 8B 44 24 10 8B 4C 24 14 8B F8 2B 46 08", 25);
+    g_va_autosave_tick_ret = mem.find_text_pattern_unique(
+        "FF 15 ?? ?? ?? ?? 2B 44 24 10 3D E8 03 00 00 72 EF 5F 5E 5D 33 C0 5B 81 C4 0C 01 00 00 C2 0C 00", 6);
+    g_va_loadthread_tick_ret = mem.find_text_pattern_unique(
+        "FF D5 2B 44 24 10 3D E8 03 00 00 72 F3 5F 5E 5D 33 C0 5B 81 C4 0C 01 00 00 C2 04 00", 2);
+    g_va_read_complete_sleep_ret = mem.find_text_pattern_unique(
+        "69 C0 E8 03 00 00 C1 EA 0A 33 D2 F7 F7 3B C8 73 0B 6A 01 2B C1 50 "
+        "FF 15 ?? ?? ?? ?? 56 FF 15 ?? ?? ?? ?? 8B 44 24 10 83 C0 03 83 F8 03", 28);
+    g_va_hdd_empty_sleep_ret = mem.find_text_pattern_unique(
+        "FF 94 24 74 01 00 00 83 C4 18 E9 ?? ?? ?? ?? 6A 01 6A 0F "
+        "FF 15 ?? ?? ?? ?? E9 ?? ?? ?? ?? 8B 35 ?? ?? ?? ?? 81 C6 48 7A 02 00", 25);
+    g_va_hdd_shutdown_sleep_ret = mem.find_text_pattern_unique(
+        "8B 7C 24 18 6A 01 6A 0F FF 15 ?? ?? ?? ?? 57 C6 44 24 17 01 "
+        "FF 15 ?? ?? ?? ?? 8B 74 24 14 33 FF", 14);
+}
+
 void* guest_thread_trampoline(void* raw) {
     uint32_t start_va = 0, param = 0, stack_size = 0;
     std::shared_ptr<WinHandle> h;
@@ -392,6 +437,7 @@ void* guest_thread_trampoline(void* raw) {
         stack_size = info->stack_size;
         h = std::move(info->handle);
     } // Destroy ThreadStartInfo BEFORE call_va so ExitThread/pthread_exit never leaks it!
+
     g_tls_thread_handle = h;
     uint64_t my_mach_tid = 0;
     pthread_threadid_np(nullptr, &my_mach_tid);
@@ -406,11 +452,12 @@ void* guest_thread_trampoline(void* raw) {
         }
         if (lbl.empty()) {
             uint32_t real_va = sva;
-            if (sva == 0x009AB484u && prm >= 0x10000u && prm < 0xF0000000u) {
+            if (g_va_threadstartex != 0u && sva == g_va_threadstartex && prm >= 0x10000u && prm < 0xF0000000u) {
                 uint32_t inner_va = mem_r32(prm + 0x54u);
                 uint32_t inner_param = mem_r32(prm + 0x58u);
                 if (inner_va) real_va = inner_va;
-                if ((inner_va == 0x008B87F0u || inner_va == 0x008B8A80u) &&
+                if (((g_va_eathread_proc_1 != 0u && inner_va == g_va_eathread_proc_1) ||
+                     (g_va_eathread_proc_2 != 0u && inner_va == g_va_eathread_proc_2)) &&
                     inner_param >= 0x10000u && inner_param < 0xF0000000u) {
                     uint32_t ea_va = mem_r32(inner_param + 0x10u);
                     if (ea_va) real_va = ea_va;
@@ -548,6 +595,7 @@ bool HandleTable::close(uint32_t h) {
 }
 
 void register_kernel32() {
+    resolve_kernel32_pe_hooks();
     auto& d = Dispatch::instance();
     auto reg = [&](const char* name, auto&& h) {
         d.register_import("KERNEL32.dll", name, std::forward<decltype(h)>(h));
@@ -897,10 +945,10 @@ void register_kernel32() {
             ret_stdcall(c, 2, WAIT_FAILED);
             return;
         }
-        // Criterion's JobThread::Run() (0x0094B370 -> 0x0094B3A3) polls with a 1ms fallback timeout
-        // even though JobManager::WakeAllActiveThreads() (0x0094AEA0) already signals SetEvent() on job submit.
+        // Criterion's JobThread::Run() polls with a 1ms fallback timeout even though
+        // JobManager::WakeAllActiveThreads() already signals SetEvent() on job submit.
         // Raising the idle safety-net timeout from 1ms -> 10ms eliminates ~6,000 idle wakeups/sec with 0us job latency!
-        if (ms == 1u && mem_r32(c->esp) == 0x0094B3A3u) {
+        if (ms == 1u && g_va_jobthread_wait_ret != 0u && mem_r32(c->esp) == g_va_jobthread_wait_ret) {
             ms = 10u;
         }
         ret_stdcall(c, 2, wait_single_object(h, ms, c->thread_id));
@@ -1533,7 +1581,8 @@ void register_kernel32() {
         // Two-stage hybrid sleep-then-spin for Burnout's 60 Hz frame-limiter loop (func_0083A370 @ L_0083A3B0):
         // Stage 1 wakes ~1.5 ms early to absorb macOS timer coalescing without overshooting 16.67 ms (fixes 57.8 FPS drift);
         // Stage 2 steps down via short halving sleeps to 0.20 ms before the deadline, then yields the final 0.20 ms (+/-1 us precision).
-        if (mem_r32(c->esp) == 0x0083A3B7u && c->esi != 0u && c->esi < 0xF0000000u) {
+        if (g_va_frame_limiter_qpc_ret != 0u && mem_r32(c->esp) == g_va_frame_limiter_qpc_ret &&
+            c->esi != 0u && c->esi < 0xF0000000u) {
             static thread_local bool s_qos_set = false;
             if (!s_qos_set) {
                 pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -1586,7 +1635,8 @@ void register_kernel32() {
         // Gate busy-wait sleep specifically to AutosaveThread (func_007E1EB0 -> 0x007E1FB6)
         // and LoadThread (func_007E1FD0 -> 0x007E20D4) 1000ms display-hold spin loops so
         // legitimate GetTickCount bursts (DirtySDK, EAThread) never suffer spurious 5ms stalls.
-        if (ret_va == 0x007E1FB6u || ret_va == 0x007E20D4u) {
+        if ((g_va_autosave_tick_ret != 0u && ret_va == g_va_autosave_tick_ret) ||
+            (g_va_loadthread_tick_ret != 0u && ret_va == g_va_loadthread_tick_ret)) {
             usleep(5000u);
             ms = now_ns() / 1000000ULL;
         }
@@ -1618,14 +1668,15 @@ void register_kernel32() {
         // HDD/DVD bandwidth cap (~30 MB/s, sleeping ~33 ms per 1 MiB read chunk) that stalls boot
         // loading and delays TRK_UNIT world streaming while driving. Bypassing it matches unlimited
         // NVMe storage bandwidth (identical to when the rate cap field at esi+0x13C is 0).
-        if (ret_va == 0x00846901u) {
+        if (g_va_read_complete_sleep_ret != 0u && ret_va == g_va_read_complete_sleep_ret) {
             ret_stdcall(c, 2, 0);
             return;
         }
-        // CgsFileSystem:p_hdd empty-queue fallback (0x00848DE6) and shutdown poll (0x0084900E)
+        // CgsFileSystem:p_hdd empty-queue fallback and shutdown poll
         // sleep 15 ms; capping to 1 ms removes I/O wakeup bubbles without raising idle wakeups
         // (normal idle waits block inside WaitForSingleObject(sem, INFINITE)).
-        if (ms == 15u && (ret_va == 0x00848DE6u || ret_va == 0x0084900Eu)) {
+        if (ms == 15u && ((g_va_hdd_empty_sleep_ret != 0u && ret_va == g_va_hdd_empty_sleep_ret) ||
+                          (g_va_hdd_shutdown_sleep_ret != 0u && ret_va == g_va_hdd_shutdown_sleep_ret))) {
             ms = 1u;
         }
         if (ms > 0) sleep_ms_64(ms);

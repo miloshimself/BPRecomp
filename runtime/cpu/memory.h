@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace bp {
 
@@ -64,6 +65,15 @@ public:
     uint32_t size_of_image() const { return size_of_image_; }
     uint32_t rsrc_va() const { return rsrc_va_; }
     uint32_t rsrc_size() const { return rsrc_size_; }
+    uint32_t text_va() const { return text_va_; }
+    uint32_t text_size() const { return text_size_; }
+    uint32_t rdata_va() const { return rdata_va_; }
+    uint32_t rdata_size() const { return rdata_size_; }
+
+    // Scan loaded PE .text section for a space-separated hex byte pattern ("??" = wildcard).
+    // Returns all matching VAs (+ result_offset), or the single VA iff exactly 1 match exists (else 0).
+    std::vector<uint32_t> find_text_pattern_all(const char* pattern, int32_t result_offset = 0) const;
+    uint32_t find_text_pattern_unique(const char* pattern, int32_t result_offset = 0) const;
 
 private:
     GuestMemory() = default;
@@ -72,6 +82,10 @@ private:
     uint32_t size_of_image_ = 0;
     uint32_t rsrc_va_ = 0;
     uint32_t rsrc_size_ = 0;
+    uint32_t text_va_ = 0;
+    uint32_t text_size_ = 0;
+    uint32_t rdata_va_ = 0;
+    uint32_t rdata_size_ = 0;
 };
 
 }  // namespace bp

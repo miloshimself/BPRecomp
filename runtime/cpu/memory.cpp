@@ -174,18 +174,98 @@ bool GuestMemory::load_pe_image(const std::string& exe_path) {
     std::memset(g_mem + image_base_, 0, size_of_image_);
     std::memcpy(g_mem + image_base_, raw.data(), std::min<size_t>(size_of_headers, raw.size()));
 
+    text_va_ = 0;
+    text_size_ = 0;
+    rdata_va_ = 0;
+    rdata_size_ = 0;
     uint32_t sect_off = opt + opt_sz;
     for (uint16_t i = 0; i < nsect; ++i) {
         uint32_t s = sect_off + i * 40;
+        char sec_name[9] = {};
+        std::memcpy(sec_name, raw.data() + s, 8);
+        uint32_t vsz = rd32(raw, s + 8);
         uint32_t rva = rd32(raw, s + 12);
         uint32_t rsz = rd32(raw, s + 16);
         uint32_t roff = rd32(raw, s + 20);
         if (rsz > 0 && roff < raw.size() && rva < size_of_image_) {
             size_t copy_len = std::min<size_t>({rsz, raw.size() - roff, size_of_image_ - rva});
             std::memcpy(g_mem + image_base_ + rva, raw.data() + roff, copy_len);
+            uint32_t mapped_len = static_cast<uint32_t>(std::min<size_t>(copy_len, vsz ? vsz : copy_len));
+            if (std::strcmp(sec_name, ".text") == 0) {
+                text_va_ = image_base_ + rva;
+                text_size_ = mapped_len;
+            } else if (std::strcmp(sec_name, ".rdata") == 0) {
+                rdata_va_ = image_base_ + rva;
+                rdata_size_ = mapped_len;
+            }
         }
     }
     return true;
+}
+
+std::vector<uint32_t> GuestMemory::find_text_pattern_all(const char* pattern, int32_t result_offset) const {
+    std::vector<uint32_t> hits;
+    if (!g_mem || !pattern || text_va_ == 0 || text_size_ == 0) return hits;
+
+    std::vector<int16_t> bytes;
+    const char* p = pattern;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') ++p;
+        if (!*p) break;
+        if (p[0] == '?' && p[1] == '?') {
+            bytes.push_back(-1);
+            p += 2;
+        } else {
+            auto hex_val = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            int hi = hex_val(p[0]);
+            int lo = p[1] ? hex_val(p[1]) : -1;
+            if (hi < 0 || lo < 0) return hits;
+            bytes.push_back(static_cast<int16_t>((hi << 4) | lo));
+            p += 2;
+        }
+    }
+    if (bytes.empty() || bytes.size() > text_size_) return hits;
+
+    // Anchor on the first non-wildcard byte for fast scanning
+    size_t anchor = 0;
+    while (anchor < bytes.size() && bytes[anchor] < 0) ++anchor;
+    if (anchor == bytes.size()) return hits;
+    const uint8_t anchor_byte = static_cast<uint8_t>(bytes[anchor]);
+
+    const uint8_t* base = g_mem + text_va_;
+    const size_t n = bytes.size();
+    const size_t limit = text_size_ - n;
+    for (size_t i = 0; i <= limit; ) {
+        const uint8_t* found = static_cast<const uint8_t*>(
+            std::memchr(base + i + anchor, anchor_byte, (limit - i) + 1));
+        if (!found) break;
+        size_t pos = static_cast<size_t>(found - base) - anchor;
+        bool ok = true;
+        for (size_t k = 0; k < n; ++k) {
+            if (bytes[k] >= 0 && base[pos + k] != static_cast<uint8_t>(bytes[k])) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            int64_t va = static_cast<int64_t>(text_va_) + static_cast<int64_t>(pos) + result_offset;
+            if (va >= 0 && va <= 0xFFFFFFFFLL) {
+                hits.push_back(static_cast<uint32_t>(va));
+            }
+        }
+        i = pos + 1;
+    }
+    return hits;
+}
+
+uint32_t GuestMemory::find_text_pattern_unique(const char* pattern, int32_t result_offset) const {
+    auto hits = find_text_pattern_all(pattern, result_offset);
+    return (hits.size() == 1) ? hits[0] : 0u;
 }
 
 uint32_t GuestMemory::virtual_alloc(uint32_t preferred_addr, uint32_t size, uint32_t /*alloc_type*/, uint32_t /*protect*/) {

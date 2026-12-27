@@ -109,12 +109,54 @@ constexpr uint8_t kFORMAT_VideoInfo[16] = {
     0xBF, 0x01, 0x00, 0xAA, 0x00, 0x55, 0x59, 0x5A
 };
 
-// Burnout Paradise internal CBaseVideoRenderer constants (verified in recomp_073.c)
-constexpr uint32_t kBP_ConfigWebcamPathVA   = 0x011021A8u;
-constexpr uint32_t kBP_RendererVtableVA     = 0x00AAC0F8u;
-constexpr uint32_t kBP_RendererCheckMT_VA   = 0x00838C60u;
-constexpr uint32_t kBP_RendererSetMT_VA     = 0x00838D10u;
-constexpr uint32_t kBP_RendererDoSample_VA  = 0x00838DB0u;
+// Burnout Paradise internal CBaseVideoRenderer addresses — resolved dynamically from the
+// loaded PE image so all v1.1.0.0 build variants (0x009AA265, 0x009AA04B, etc.) work cleanly.
+uint32_t g_bp_config_webcam_path_va = 0u;
+uint32_t g_bp_renderer_vtable_va    = 0u;
+uint32_t g_bp_renderer_check_mt_va  = 0u;
+uint32_t g_bp_renderer_set_mt_va    = 0u;
+uint32_t g_bp_renderer_do_sample_va = 0u;
+std::once_flag g_bp_webcam_addrs_once;
+
+void resolve_webcam_pe_addrs() {
+    std::call_once(g_bp_webcam_addrs_once, []() {
+        const auto& mem = GuestMemory::instance();
+        g_bp_renderer_check_mt_va = mem.find_text_pattern_unique(
+            "53 56 8B 74 24 0C 85 F6 57 8B D9 BF 05 40 00 80 75 09 8D 47 FE 5F 5E 5B C2 04 00 "
+            "8D 46 2C 68 ?? ?? ?? ?? 50 E8 ?? ?? ?? ?? 83 C4 08 85 C0 75 0B 5F 5E B8 57 00 07 80");
+        g_bp_renderer_set_mt_va = mem.find_text_pattern_unique(
+            "8B 44 24 04 56 8B F1 8B 48 44 8B 51 34 89 96 60 01 00 00 "
+            "8B 41 38 99 33 C2 2B C2 89 86 64 01 00 00 8B 86 70 01 00 00 83 F8 14");
+        g_bp_renderer_do_sample_va = mem.find_text_pattern_unique(
+            "8B 81 68 01 00 00 8B 91 70 01 00 00 50 8B 81 6C 01 00 00 "
+            "52 50 8B 44 24 10 E8 ?? ?? ?? ?? C2 04 00");
+
+        if (uint32_t ref_va = mem.find_text_pattern_unique(
+                "8D 84 24 58 01 00 00 68 ?? ?? ?? ?? 50 E8 ?? ?? ?? ?? "
+                "83 C4 08 85 C0 74 23 8B 44 24 14 8B 08 53")) {
+            g_bp_config_webcam_path_va = mem_r32(ref_va + 8u);
+        }
+
+        if (g_bp_renderer_set_mt_va && g_bp_renderer_do_sample_va && g_bp_renderer_check_mt_va &&
+            mem.rdata_va() != 0u && mem.rdata_size() >= 0xB4u) {
+            uint32_t found_vt = 0u;
+            uint32_t matches = 0u;
+            uint32_t rva = mem.rdata_va();
+            uint32_t rend = rva + mem.rdata_size() - 0xB4u;
+            for (uint32_t p = rva; p <= rend; p += 4u) {
+                if (mem_r32(p + 0x90u) == g_bp_renderer_set_mt_va &&
+                    mem_r32(p + 0xACu) == g_bp_renderer_do_sample_va &&
+                    mem_r32(p + 0xB0u) == g_bp_renderer_check_mt_va) {
+                    found_vt = p;
+                    ++matches;
+                }
+            }
+            if (matches == 1u) {
+                g_bp_renderer_vtable_va = found_vt;
+            }
+        }
+    });
+}
 
 constexpr uint32_t kS_OK             = 0x00000000u;
 constexpr uint32_t kS_FALSE          = 0x00000001u;
@@ -951,10 +993,11 @@ void init_vtables() {
         std::string val;
 
         if (prop == "devicepath") {
-            // Burnout compares DevicePath case-insensitively against [Settings] Webcam (0x011021A8).
+            resolve_webcam_pe_addrs();
+            // Burnout compares DevicePath case-insensitively against [Settings] Webcam.
             // Since macOS has no BurnoutConfigTool.exe, if Webcam is empty/auto or doesn't match
             // any connected camera, match the system's default macOS camera (index 0) automatically.
-            std::string cfg = read_guest_cstr(kBP_ConfigWebcamPathVA);
+            std::string cfg = g_bp_config_webcam_path_va ? read_guest_cstr(g_bp_config_webcam_path_va) : std::string();
             std::string cfg_l = to_lower_ascii(cfg);
 
             if (cfg_l == "none" || cfg_l == "off" || cfg_l == "disabled") {
@@ -1251,9 +1294,11 @@ void init_vtables() {
                     }
                 }
                 if (has_new_frame) {
+                    resolve_webcam_pe_addrs();
                     uint32_t renderer_base = gs.renderer_ibase_va - 0x0Cu;
-                    if (mem_r32(renderer_base) == kBP_RendererVtableVA) {
-                        call_guest_thiscall_1(c, kBP_RendererDoSample_VA, renderer_base, gs.media_sample_va);
+                    if (g_bp_renderer_vtable_va != 0u && g_bp_renderer_do_sample_va != 0u &&
+                        mem_r32(renderer_base) == g_bp_renderer_vtable_va) {
+                        call_guest_thiscall_1(c, g_bp_renderer_do_sample_va, renderer_base, gs.media_sample_va);
                         gs.frames_delivered++;
                         if (gs.frames_delivered == 1) {
                             std::fprintf(stderr, "[WEBCAM] First live camera frame delivered to Burnout renderer!\n");
@@ -1353,12 +1398,15 @@ void init_vtables() {
         }
 
         // Configure Burnout's internal CBaseVideoRenderer directly via CheckMediaType + SetMediaType
+        resolve_webcam_pe_addrs();
         uint32_t renderer_base = prenderer - 0x0Cu;
-        if (prenderer >= 0x10u && mem_r32(renderer_base) == kBP_RendererVtableVA) {
+        if (prenderer >= 0x10u && g_bp_renderer_vtable_va != 0u &&
+            g_bp_renderer_check_mt_va != 0u && g_bp_renderer_set_mt_va != 0u &&
+            mem_r32(renderer_base) == g_bp_renderer_vtable_va) {
             uint32_t pmt = alloc_rgb24_media_type(w, h);
-            uint32_t hr_check = call_guest_thiscall_1(c, kBP_RendererCheckMT_VA, renderer_base, pmt);
+            uint32_t hr_check = call_guest_thiscall_1(c, g_bp_renderer_check_mt_va, renderer_base, pmt);
             uint32_t hr_set = (hr_check == kS_OK)
-                ? call_guest_thiscall_1(c, kBP_RendererSetMT_VA, renderer_base, pmt)
+                ? call_guest_thiscall_1(c, g_bp_renderer_set_mt_va, renderer_base, pmt)
                 : hr_check;
             free_media_type(pmt);
             std::fprintf(stderr, "[WEBCAM] RenderStream configured Burnout CBaseVideoRenderer (%dx%d RGB24): CheckMT=0x%X SetMT=0x%X\n",

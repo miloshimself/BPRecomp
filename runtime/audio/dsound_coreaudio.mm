@@ -954,9 +954,18 @@ void hook_stream_play_0082E940(X86Context* ctx) {
 }  // namespace
 
 void install_audio_hooks() {
-    g_orig_stream_play_0082E940 = Dispatch::instance().override_text_func(0x0082E940u, hook_stream_play_0082E940);
+    // Locate SndPlayer1_CgsStreamMod::Play by unique byte signature so both OEP 0x009AA265
+    // and shifted v1.1.0.0 builds (e.g. OEP 0x009AA04B) hook the exact right function safely.
+    uint32_t play_va = GuestMemory::instance().find_text_pattern_unique(
+        "83 EC 18 53 8B 5C 24 20 D9 43 38 55 56 57 8B 7B 04 "
+        "0F B6 B7 7F 01 00 00 D9 9F 64 01 00 00 0F B7 8F 7C 01 00 00");
+    if (play_va == 0u) {
+        std::fprintf(stderr, "[WARN] SndPlayer1_CgsStreamMod::Play signature not found — skipping hook\n");
+        return;
+    }
+    g_orig_stream_play_0082E940 = Dispatch::instance().override_text_func(play_va, hook_stream_play_0082E940);
     if (!g_orig_stream_play_0082E940) {
-        std::fprintf(stderr, "[WARN] Failed to hook SndPlayer1_CgsStreamMod::Play (0x0082E940)\n");
+        std::fprintf(stderr, "[WARN] Failed to hook SndPlayer1_CgsStreamMod::Play (0x%08X)\n", play_va);
     }
 }
 
