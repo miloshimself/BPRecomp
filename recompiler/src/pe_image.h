@@ -58,6 +58,7 @@ public:
     bool is_in_text(uint32_t va) const { return va >= text_start_ && va < text_end_; }
     bool is_valid_va(uint32_t va) const;
     bool is_iat_va(uint32_t va) const { return iat_map_.find(va) != iat_map_.end(); }
+    bool is_in_pe_metadata(uint32_t va) const;
 
     const uint8_t* ptr_at_va(uint32_t va, size_t* avail_out = nullptr) const;
     bool read_u8(uint32_t va, uint8_t& out) const;
@@ -93,6 +94,7 @@ private:
     std::unordered_map<uint32_t, ImportEntry> iat_map_;
     std::vector<ExportEntry> exports_;
     std::unordered_map<uint32_t, std::string> export_names_;
+    std::vector<std::pair<uint32_t, uint32_t>> pe_metadata_ranges_;
 };
 
 }  // namespace bp

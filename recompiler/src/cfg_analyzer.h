@@ -77,6 +77,7 @@ private:
     cs_insn* cs_buf_ = nullptr;
 
     std::set<uint32_t> func_entries_;
+    std::unordered_set<uint32_t> confirmed_func_entries_; // Entry point, exports, direct calls/tail-calls
     std::map<uint32_t, FunctionInfo> functions_;
     std::unordered_map<uint32_t, DecodedInsn> insns_;
     std::unordered_set<uint32_t> jump_table_addrs_; // Known switch-table data addresses in .text

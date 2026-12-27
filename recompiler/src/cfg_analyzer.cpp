@@ -164,7 +164,14 @@ void CFGAnalyzer::discover_switch_table(uint32_t jmp_va, const DecodedInsn& insn
     auto record_slot = [&](uint32_t entry_va, uint32_t target) {
         out_targets.push_back(target);
         if (pe_.is_in_text(entry_va)) {
-            for (uint32_t k = 0; k < 4; ++k) jump_table_addrs_.insert(entry_va + k);
+            for (uint32_t k = 0; k < 4; ++k) {
+                uint32_t slot_byte = entry_va + k;
+                jump_table_addrs_.insert(slot_byte);
+                if (!confirmed_func_entries_.count(slot_byte)) {
+                    func_entries_.erase(slot_byte);
+                    functions_.erase(slot_byte);
+                }
+            }
         }
     };
 
@@ -179,8 +186,15 @@ void CFGAnalyzer::discover_switch_table(uint32_t jmp_va, const DecodedInsn& insn
     }
     for (uint32_t i = start_i; i < MAX_CASES; ++i) {
         uint32_t entry_va = tbl + i * 4;
-        if (i > start_i && func_entries_.count(entry_va)) break;
+        if (i > start_i && confirmed_func_entries_.count(entry_va)) break;
         if (!is_valid_case(entry_va, target)) break;
+        if (i > start_i && func_entries_.count(entry_va)) {
+            // A speculative .rdata/.data seed can land inside an inline jump table.
+            // Keep the boundary unless the slot and its successor are both valid
+            // nearby code pointers, continuing the run already seen.
+            uint32_t next_target = 0;
+            if (i + 1 >= MAX_CASES || !is_valid_case(entry_va + 4, next_target)) break;
+        }
         record_slot(entry_va, target);
     }
 
@@ -190,8 +204,13 @@ void CFGAnalyzer::discover_switch_table(uint32_t jmp_va, const DecodedInsn& insn
         for (uint32_t i = 1; i <= MAX_NEG_CASES; ++i) {
             if (tbl < i * 4) break;
             uint32_t entry_va = tbl - i * 4;
-            if (func_entries_.count(entry_va)) break;
+            if (confirmed_func_entries_.count(entry_va)) break;
             if (!is_valid_case(entry_va, target)) break;
+            if (func_entries_.count(entry_va)) {
+                uint32_t prev_target = 0;
+                if (i + 1 > MAX_NEG_CASES || tbl < (i + 1) * 4 ||
+                    !is_valid_case(entry_va - 4, prev_target)) break;
+            }
             record_slot(entry_va, target);
         }
     }
@@ -258,6 +277,7 @@ void CFGAnalyzer::trace_function(uint32_t entry_va, std::vector<uint32_t>& new_f
                 if (insn.has_imm_target && pe_.is_in_text(insn.imm_target)) {
                     // Special case: PIC `call $+5` is NOT a separate function!
                     if (insn.imm_target != next_va) {
+                        confirmed_func_entries_.insert(insn.imm_target);
                         if (!func_entries_.count(insn.imm_target)) {
                             func_entries_.insert(insn.imm_target);
                             new_func_queue.push_back(insn.imm_target);
@@ -298,6 +318,7 @@ void CFGAnalyzer::trace_function(uint32_t entry_va, std::vector<uint32_t>& new_f
                     }
                     if (is_tail) {
                         fn.tail_call_targets.insert(tgt);
+                        confirmed_func_entries_.insert(tgt);
                         if (!func_entries_.count(tgt)) {
                             func_entries_.insert(tgt);
                             new_func_queue.push_back(tgt);
@@ -347,13 +368,17 @@ bool CFGAnalyzer::analyze() {
     std::vector<uint32_t> queue;
 
     // 1. Seed Entry Point
+    confirmed_func_entries_.insert(pe_.entry_point_va());
     func_entries_.insert(pe_.entry_point_va());
     queue.push_back(pe_.entry_point_va());
 
     // 2. Seed all Exported symbols
     for (const auto& exp : pe_.exports()) {
-        if (pe_.is_in_text(exp.va) && func_entries_.insert(exp.va).second) {
-            queue.push_back(exp.va);
+        if (pe_.is_in_text(exp.va)) {
+            confirmed_func_entries_.insert(exp.va);
+            if (func_entries_.insert(exp.va).second) {
+                queue.push_back(exp.va);
+            }
         }
     }
 
@@ -372,6 +397,7 @@ bool CFGAnalyzer::analyze() {
         uint32_t end = sec.va + std::min(sec.virtual_size, sec.raw_size);
         uint32_t stride = (sec.name == ".data") ? 2u : 4u;
         for (uint32_t p = sec.va; p + 4 <= end; p += stride) {
+            if (pe_.is_in_pe_metadata(p)) continue;
             uint32_t val = 0;
             if (!pe_.read_u32(p, val)) continue;
             if (!pe_.is_in_text(val)) continue;

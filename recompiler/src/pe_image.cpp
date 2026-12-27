@@ -84,6 +84,24 @@ bool PEImage::load(const std::string& path) {
     uint32_t export_rva = (num_dd > 0) ? rd32(raw_, dd_off + 0) : 0;
     uint32_t import_rva = (num_dd > 1) ? rd32(raw_, dd_off + 8) : 0;
 
+    // Record PE data directories that contain RVAs or metadata structures (not runtime code VAs)
+    // so speculative pointer scans in .rdata/.data never misinterpret PE RVAs as .text addresses.
+    pe_metadata_ranges_.clear();
+    auto add_meta_range = [&](uint32_t va, uint32_t size) {
+        if (size == 0) return;
+        uint32_t end = (va <= UINT32_MAX - size) ? (va + size) : UINT32_MAX;
+        pe_metadata_ranges_.emplace_back(va, end);
+    };
+    for (uint32_t dir_idx : {0u, 1u, 6u, 10u, 11u, 12u, 13u, 14u}) {
+        if (dir_idx < num_dd) {
+            uint32_t drva = rd32(raw_, dd_off + dir_idx * 8);
+            uint32_t dsz = rd32(raw_, dd_off + dir_idx * 8 + 4);
+            if (drva != 0 && dsz != 0) {
+                add_meta_range(image_base_ + drva, dsz);
+            }
+        }
+    }
+
     // Load sections
     uint32_t sect_off = opt + opt_sz;
     sections_.clear();
@@ -137,7 +155,8 @@ bool PEImage::load(const std::string& path) {
                 uint32_t thunk_off = 0;
                 if (!rva_to_offset(thunk_rva, thunk_off)) continue;
 
-                for (uint32_t slot = 0;; ++slot) {
+                uint32_t slot = 0;
+                for (;; ++slot) {
                     if (thunk_off + slot * 4 + 4 > raw_.size()) break;
                     uint32_t val = rd32(raw_, thunk_off + slot * 4);
                     if (val == 0) break;
@@ -159,6 +178,8 @@ bool PEImage::load(const std::string& path) {
                     imports_.push_back(ent);
                     iat_map_[ent.iat_va] = ent;
                 }
+                if (ilt_rva != 0) add_meta_range(image_base_ + ilt_rva, (slot + 1) * 4);
+                if (iat_rva != 0) add_meta_range(image_base_ + iat_rva, (slot + 1) * 4);
             }
         }
     }
@@ -168,10 +189,14 @@ bool PEImage::load(const std::string& path) {
         uint32_t eo = 0;
         if (rva_to_offset(export_rva, eo) && eo + 40 <= raw_.size()) {
             uint32_t ord_base = rd32(raw_, eo + 16);
+            uint32_t num_funcs = rd32(raw_, eo + 20);
             uint32_t num_names = rd32(raw_, eo + 24);
             uint32_t funcs_rva = rd32(raw_, eo + 28);
             uint32_t names_rva = rd32(raw_, eo + 32);
             uint32_t ords_rva = rd32(raw_, eo + 36);
+            if (funcs_rva != 0) add_meta_range(image_base_ + funcs_rva, num_funcs * 4);
+            if (names_rva != 0) add_meta_range(image_base_ + names_rva, num_names * 4);
+            if (ords_rva != 0) add_meta_range(image_base_ + ords_rva, num_names * 2);
 
             uint32_t fo = 0, no = 0, oo = 0;
             if (rva_to_offset(funcs_rva, fo) && rva_to_offset(names_rva, no) && rva_to_offset(ords_rva, oo)) {
@@ -200,6 +225,13 @@ bool PEImage::load(const std::string& path) {
 
 bool PEImage::is_valid_va(uint32_t va) const {
     return va >= image_base_ && (va - image_base_) < size_of_image_;
+}
+
+bool PEImage::is_in_pe_metadata(uint32_t va) const {
+    for (const auto& [start, end] : pe_metadata_ranges_) {
+        if (va >= start && va < end) return true;
+    }
+    return false;
 }
 
 const uint8_t* PEImage::ptr_at_va(uint32_t va, size_t* avail_out) const {
