@@ -267,6 +267,21 @@ BpFunc Dispatch::lookup_func(uint32_t va) const {
     return (it != g_dyn_funcs.end()) ? it->second : nullptr;
 }
 
+BpFunc Dispatch::override_text_func(uint32_t va, BpFunc replacement) {
+    if (!replacement || va < g_text_base || va >= g_text_base + g_text_span) return nullptr;
+    uint32_t h = (va * 0x9E3779B1u) >> 15;
+    for (;;) {
+        TextHashSlot& s = g_text_hash[h & kTextHashMask];
+        if (s.va == va) {
+            BpFunc prev = s.fn;
+            s.fn = replacement;
+            return prev;
+        }
+        if (s.va == 0u) return nullptr;
+        ++h;
+    }
+}
+
 static inline void dispatch_call_fast(X86Context* ctx, uint32_t va) {
     // 1. Recompiled game function (hottest path: L2-resident 2 MiB open-addressed hash table)
     uint32_t text_off = va - g_text_base;

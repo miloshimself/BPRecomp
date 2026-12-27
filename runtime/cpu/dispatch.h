@@ -53,6 +53,9 @@ public:
     // Lookup a recompiled guest function VA
     BpFunc lookup_func(uint32_t va) const;
 
+    // Replace a .text function entry in the indirect dispatch table (returns previous BpFunc)
+    BpFunc override_text_func(uint32_t va, BpFunc replacement);
+
     // Invoke any guest VA or synthetic thunk VA (used by CreateThread, WndProc, SEH, etc.)
     void call_va(X86Context* ctx, uint32_t va);
     void jmp_va(X86Context* ctx, uint32_t va);

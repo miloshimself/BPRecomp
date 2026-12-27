@@ -248,6 +248,7 @@ int main(int argc, char** argv) {
     bp::win32::register_audio();
     bp::win32::register_input();
     bp::Dispatch::instance().init();
+    bp::win32::install_audio_hooks();
 
     // 4. Create main thread X86Context, stack, and TEB
     X86Context ctx{};

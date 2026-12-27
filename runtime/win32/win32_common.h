@@ -154,6 +154,7 @@ struct WinHandle {
     // Thread
     uint32_t tid = 0;
     uint32_t exit_code = 259u; // STILL_ACTIVE
+    int32_t priority = 0;      // Win32 THREAD_PRIORITY_*
     bool suspended = false;
     pthread_t pth{};
     bool has_pthread = false;
@@ -270,6 +271,7 @@ void register_d3d9();
 void prewarm_d3d9_metal();
 void shutdown_d3d9_metal();
 void register_audio();
+void install_audio_hooks();
 void prewarm_audio();
 void shutdown_audio();
 void register_input();

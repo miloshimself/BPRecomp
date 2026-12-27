@@ -3,7 +3,10 @@
 
 extern "C" BpFunc bp_lookup_aems_func(const uint8_t* code, uint32_t max_size, const char** out_name);
 
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#include <pthread/qos.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
@@ -423,9 +426,27 @@ void* guest_thread_trampoline(void* raw) {
     apply_thread_label(start_va, param);
 
     // Wait if created suspended
+    int32_t initial_prio = 0;
     {
         std::unique_lock<std::mutex> lk(h->mtx);
         while (h->suspended) h->cv.wait(lk);
+        initial_prio = h->priority;
+    }
+    // Apply any Win32 thread priority configured before ResumeThread (e.g., RWAudioCore Dac)
+    if (initial_prio != 0) {
+        qos_class_t qc = QOS_CLASS_USER_INITIATED;
+        int rel = 0;
+        integer_t imp = 0;
+        if (initial_prio >= 15)      { qc = QOS_CLASS_USER_INTERACTIVE; rel = 0;  imp = 15; }
+        else if (initial_prio >= 2)  { qc = QOS_CLASS_USER_INTERACTIVE; rel = -1; imp = 8;  }
+        else if (initial_prio >= 1)  { qc = QOS_CLASS_USER_INTERACTIVE; rel = -2; imp = 4;  }
+        else if (initial_prio <= -15){ qc = QOS_CLASS_BACKGROUND;       rel = 0;  imp = -15;}
+        else if (initial_prio <= -2) { qc = QOS_CLASS_UTILITY;          rel = -2; imp = -8; }
+        else if (initial_prio < 0)   { qc = QOS_CLASS_UTILITY;          rel = 0;  imp = -4; }
+        pthread_set_qos_class_self_np(qc, rel);
+        thread_precedence_policy_data_t pol{imp};
+        thread_policy_set(mach_thread_self(), THREAD_PRECEDENCE_POLICY,
+                          reinterpret_cast<thread_policy_t>(&pol), THREAD_PRECEDENCE_POLICY_COUNT);
     }
     // Re-apply label in case RaiseException(0x406D1388) named this thread while suspended
     apply_thread_label(start_va, param);
@@ -987,8 +1008,70 @@ void register_kernel32() {
         }
         ret_stdcall(c, 2, 0);
     });
-    reg("SetThreadPriority", [](X86Context* c) { ret_stdcall(c, 2, 1); });
-    reg("GetThreadPriority", [](X86Context* c) { ret_stdcall(c, 1, 0); });
+    reg("SetThreadPriority", [](X86Context* c) {
+        uint32_t hv = stack_arg(c, 0);
+        int32_t prio = static_cast<int32_t>(stack_arg(c, 1));
+        auto apply_prio = [](int32_t p, thread_port_t mach_th, bool is_self) {
+            qos_class_t qc = QOS_CLASS_USER_INITIATED;
+            int rel = 0;
+            integer_t imp = 0;
+            if (p >= 15)       { qc = QOS_CLASS_USER_INTERACTIVE; rel = 0;  imp = 15; }
+            else if (p >= 2)   { qc = QOS_CLASS_USER_INTERACTIVE; rel = -1; imp = 8;  }
+            else if (p >= 1)   { qc = QOS_CLASS_USER_INTERACTIVE; rel = -2; imp = 4;  }
+            else if (p <= -15) { qc = QOS_CLASS_BACKGROUND;       rel = 0;  imp = -15;}
+            else if (p <= -2)  { qc = QOS_CLASS_UTILITY;          rel = -2; imp = -8; }
+            else if (p < 0)    { qc = QOS_CLASS_UTILITY;          rel = 0;  imp = -4; }
+            if (is_self) pthread_set_qos_class_self_np(qc, rel);
+            if (mach_th != MACH_PORT_NULL) {
+                thread_precedence_policy_data_t pol{imp};
+                thread_policy_set(mach_th, THREAD_PRECEDENCE_POLICY,
+                                  reinterpret_cast<thread_policy_t>(&pol), THREAD_PRECEDENCE_POLICY_COUNT);
+            }
+        };
+        if (hv == 0xFFFFFFFEu) {
+            if (g_tls_thread_handle) {
+                std::lock_guard<std::mutex> lk(g_tls_thread_handle->mtx);
+                g_tls_thread_handle->priority = prio;
+            }
+            apply_prio(prio, mach_thread_self(), true);
+            ret_stdcall(c, 2, 1);
+            return;
+        }
+        auto h = HandleTable::instance().get(hv);
+        if (h && h->kind == HandleKind::Thread) {
+            bool is_self = (h->tid == c->thread_id);
+            thread_port_t mach_th = MACH_PORT_NULL;
+            {
+                std::lock_guard<std::mutex> lk(h->mtx);
+                h->priority = prio;
+                if (is_self) mach_th = mach_thread_self();
+                else if (h->has_pthread && !h->signaled) mach_th = pthread_mach_thread_np(h->pth);
+            }
+            apply_prio(prio, mach_th, is_self);
+            ret_stdcall(c, 2, 1);
+            return;
+        }
+        ret_stdcall(c, 2, 1);
+    });
+    reg("GetThreadPriority", [](X86Context* c) {
+        uint32_t hv = stack_arg(c, 0);
+        if (hv == 0xFFFFFFFEu) {
+            int32_t p = 0;
+            if (g_tls_thread_handle) {
+                std::lock_guard<std::mutex> lk(g_tls_thread_handle->mtx);
+                p = g_tls_thread_handle->priority;
+            }
+            ret_stdcall(c, 1, static_cast<uint32_t>(p));
+            return;
+        }
+        auto h = HandleTable::instance().get(hv);
+        if (h && h->kind == HandleKind::Thread) {
+            std::lock_guard<std::mutex> lk(h->mtx);
+            ret_stdcall(c, 1, static_cast<uint32_t>(h->priority));
+            return;
+        }
+        ret_stdcall(c, 1, 0);
+    });
     reg("SetThreadIdealProcessor", [](X86Context* c) { ret_stdcall(c, 2, 0); });
     reg("GetCurrentThread", [](X86Context* c) { ret_stdcall(c, 0, 0xFFFFFFFEu); });
     reg("GetCurrentThreadId", [](X86Context* c) { ret_stdcall(c, 0, c->thread_id); });

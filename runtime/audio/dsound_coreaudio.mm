@@ -8,8 +8,10 @@
 #include <mach/mach_time.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -20,6 +22,14 @@
 namespace bp::win32 {
 
 namespace {
+
+inline bool audio_diag_enabled() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("BP_AUDIO_DIAG");
+        return env && env[0] != '\0' && env[0] != '0';
+    }();
+    return enabled;
+}
 
 constexpr uint32_t DS_OK_VAL              = 0x00000000u;
 constexpr uint32_t DSERR_INVALIDPARAM     = 0x80070057u;
@@ -104,7 +114,7 @@ struct DSoundBufferObj {
         if (buffer_bytes == 0 || block_align == 0) return 0;
         uint32_t total_frames = buffer_bytes / block_align;
         if (total_frames == 0) return 0;
-        uint32_t f = static_cast<uint32_t>(std::fmod(play_frame.load(std::memory_order_relaxed), static_cast<double>(total_frames)));
+        uint32_t f = static_cast<uint32_t>(std::fmod(play_frame.load(std::memory_order_acquire), static_cast<double>(total_frames)));
         return (f * block_align) % buffer_bytes;
     }
 };
@@ -125,9 +135,20 @@ struct CoreAudioDSound {
 
     AudioComponentInstance audio_unit = nullptr;
     std::atomic<bool> audio_running{false};
+    std::atomic<bool> shutting_down{false};
+    std::atomic<bool> restart_pending{false};
+    bool device_listener_installed = false;
     std::atomic<uint32_t> last_cb_frames{512u};
     float focus_gain = 1.0f;
     mach_timebase_info_data_t tb{};
+
+    // Lock-free diagnostic telemetry counters (updated on RT thread, logged off-RT when BP_AUDIO_DIAG=1)
+    std::atomic<uint64_t> diag_cb_count{0};
+    std::atomic<uint64_t> diag_frames{0};
+    std::atomic<uint64_t> diag_nans{0};
+    std::atomic<uint64_t> diag_clips{0};
+    std::atomic<uint32_t> diag_peak_x1000{0};
+    std::atomic<uint64_t> diag_last_log_ns{0};
 
     uint32_t safe_write_cursor_byte(const std::shared_ptr<DSoundBufferObj>& b) const {
         if (!b || b->buffer_bytes == 0 || b->block_align == 0) return 0;
@@ -283,20 +304,78 @@ struct CoreAudioDSound {
         const float target_gain = is_app_focused() ? 1.0f : 0.0f;
         const float ramp_step = 1.0f / 480.0f; // ~10ms de-click ramp at 48kHz
         float fg = self->focus_gain;
+        const bool diag = audio_diag_enabled();
+        uint64_t local_nans = 0;
+        uint64_t local_clips = 0;
+        float local_peak = 0.0f;
         for (UInt32 i = 0; i < inNumberFrames; ++i) {
             if (fg < target_gain) fg = std::min(target_gain, fg + ramp_step);
             else if (fg > target_gain) fg = std::max(target_gain, fg - ramp_step);
-            out[i * 2 + 0] = std::clamp(out[i * 2 + 0] * fg, -1.0f, 1.0f);
-            out[i * 2 + 1] = std::clamp(out[i * 2 + 1] * fg, -1.0f, 1.0f);
+            float l = out[i * 2 + 0] * fg;
+            float r = out[i * 2 + 1] * fg;
+            // Sanitize NaN/Inf before clamping (std::clamp(NaN, -1, 1) returns NaN, which can mute AUHAL)
+            if (!std::isfinite(l)) { l = 0.0f; local_nans++; }
+            if (!std::isfinite(r)) { r = 0.0f; local_nans++; }
+            if (diag) {
+                float al = std::fabs(l), ar = std::fabs(r);
+                float mx = (al > ar) ? al : ar;
+                if (mx > local_peak) local_peak = mx;
+                if (al > 1.0f || ar > 1.0f) local_clips++;
+            }
+            out[i * 2 + 0] = std::clamp(l, -1.0f, 1.0f);
+            out[i * 2 + 1] = std::clamp(r, -1.0f, 1.0f);
         }
         self->focus_gain = fg;
+        if (local_nans) self->diag_nans.fetch_add(local_nans, std::memory_order_relaxed);
+        if (diag) {
+            self->diag_cb_count.fetch_add(1, std::memory_order_relaxed);
+            self->diag_frames.fetch_add(inNumberFrames, std::memory_order_relaxed);
+            if (local_clips) self->diag_clips.fetch_add(local_clips, std::memory_order_relaxed);
+            uint32_t pk = static_cast<uint32_t>(std::min(local_peak, 99.0f) * 1000.0f);
+            uint32_t prev = self->diag_peak_x1000.load(std::memory_order_relaxed);
+            while (pk > prev && !self->diag_peak_x1000.compare_exchange_weak(prev, pk, std::memory_order_relaxed)) {}
+        }
         return noErr;
     }
 
-    bool init_coreaudio() {
-        if (audio_running.load(std::memory_order_acquire)) return true;
-        std::lock_guard<std::mutex> ilk(audio_init_mtx);
-        if (audio_running.load(std::memory_order_relaxed)) return true;
+    static OSStatus default_device_changed_cb(AudioObjectID /*inObjectID*/,
+                                              UInt32 /*inNumberAddresses*/,
+                                              const AudioObjectPropertyAddress* /*inAddresses*/,
+                                              void* inClientData) {
+        auto* self = static_cast<CoreAudioDSound*>(inClientData);
+        if (self) self->schedule_restart_coreaudio("default output device changed");
+        return noErr;
+    }
+
+    static void au_is_running_cb(void* inRefCon,
+                                 AudioUnit inUnit,
+                                 AudioUnitPropertyID /*inID*/,
+                                 AudioUnitScope /*inScope*/,
+                                 AudioUnitElement /*inElement*/) {
+        auto* self = static_cast<CoreAudioDSound*>(inRefCon);
+        if (!self || self->shutting_down.load(std::memory_order_acquire)) return;
+        UInt32 running = 0;
+        UInt32 sz = sizeof(running);
+        if (AudioUnitGetProperty(inUnit, kAudioOutputUnitProperty_IsRunning,
+                                 kAudioUnitScope_Global, 0, &running, &sz) == noErr && running == 0) {
+            self->schedule_restart_coreaudio("AudioUnit stopped unexpectedly");
+        }
+    }
+
+    void schedule_restart_coreaudio(const char* reason) {
+        if (shutting_down.load(std::memory_order_acquire)) return;
+        if (restart_pending.exchange(true, std::memory_order_acq_rel)) return;
+        std::thread([this, reason]() {
+            // Brief debounce so macOS audio route switches (Bluetooth/HDMI/USB) settle cleanly
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            if (!shutting_down.load(std::memory_order_acquire)) {
+                restart_coreaudio(reason);
+            }
+            restart_pending.store(false, std::memory_order_release);
+        }).detach();
+    }
+
+    bool start_audio_unit_locked() {
         AudioComponentDescription desc{};
         desc.componentType = kAudioUnitType_Output;
         desc.componentSubType = kAudioUnitSubType_DefaultOutput;
@@ -324,15 +403,62 @@ struct CoreAudioDSound {
         AudioUnitSetProperty(audio_unit, kAudioUnitProperty_SetRenderCallback,
                              kAudioUnitScope_Input, 0, &cb, sizeof(cb));
 
+        AudioUnitAddPropertyListener(audio_unit, kAudioOutputUnitProperty_IsRunning,
+                                     au_is_running_cb, this);
+
         if (AudioUnitInitialize(audio_unit) != noErr || AudioOutputUnitStart(audio_unit) != noErr) {
             AudioComponentInstanceDispose(audio_unit);
             audio_unit = nullptr;
-            std::fprintf(stderr, "[DSOUND/CoreAudio] AudioUnit unavailable (using virtual clock fallback)\n");
             return false;
         }
         audio_running.store(true, std::memory_order_release);
+        return true;
+    }
+
+    void install_device_listener_locked() {
+        if (device_listener_installed) return;
+        AudioObjectPropertyAddress addr{
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr,
+                                           default_device_changed_cb, this) == noErr) {
+            device_listener_installed = true;
+        }
+    }
+
+    bool init_coreaudio() {
+        if (audio_running.load(std::memory_order_acquire)) return true;
+        std::lock_guard<std::mutex> ilk(audio_init_mtx);
+        if (audio_running.load(std::memory_order_relaxed) || shutting_down.load(std::memory_order_acquire)) return true;
+        install_device_listener_locked();
+        if (!start_audio_unit_locked()) {
+            std::fprintf(stderr, "[DSOUND/CoreAudio] AudioUnit unavailable (using virtual clock fallback)\n");
+            return false;
+        }
         std::fprintf(stderr, "[DSOUND/CoreAudio] CoreAudio 48kHz Stereo output started\n");
         return true;
+    }
+
+    void restart_coreaudio(const char* reason) {
+        std::lock_guard<std::mutex> ilk(audio_init_mtx);
+        if (shutting_down.load(std::memory_order_acquire)) return;
+        std::fprintf(stderr, "[DSOUND/CoreAudio] Reinitializing audio output (%s)\n", reason);
+        audio_running.store(false, std::memory_order_release);
+        if (audio_unit) {
+            AudioUnitRemovePropertyListenerWithUserData(audio_unit, kAudioOutputUnitProperty_IsRunning,
+                                                        au_is_running_cb, this);
+            AudioOutputUnitStop(audio_unit);
+            AudioUnitUninitialize(audio_unit);
+            AudioComponentInstanceDispose(audio_unit);
+            audio_unit = nullptr;
+        }
+        if (start_audio_unit_locked()) {
+            std::fprintf(stderr, "[DSOUND/CoreAudio] Audio output recovered cleanly\n");
+        } else {
+            std::fprintf(stderr, "[DSOUND/CoreAudio] AudioUnit restart failed (virtual clock active)\n");
+        }
     }
 
     void advance_virtual_cursor_if_needed(const std::shared_ptr<DSoundBufferObj>& b) {
@@ -351,9 +477,22 @@ struct CoreAudioDSound {
     }
 
     void shutdown_coreaudio() {
+        shutting_down.store(true, std::memory_order_release);
         std::lock_guard<std::mutex> ilk(audio_init_mtx);
         audio_running.store(false, std::memory_order_release);
+        if (device_listener_installed) {
+            AudioObjectPropertyAddress addr{
+                kAudioHardwarePropertyDefaultOutputDevice,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &addr,
+                                              default_device_changed_cb, this);
+            device_listener_installed = false;
+        }
         if (audio_unit) {
+            AudioUnitRemovePropertyListenerWithUserData(audio_unit, kAudioOutputUnitProperty_IsRunning,
+                                                        au_is_running_cb, this);
             AudioOutputUnitStop(audio_unit);
             AudioUnitUninitialize(audio_unit);
             AudioComponentInstanceDispose(audio_unit);
@@ -473,6 +612,27 @@ void build_dsound_vtables() {
                 g.advance_virtual_cursor_if_needed(b);
                 pb = b->current_play_byte();
                 wb = g.safe_write_cursor_byte(b);
+                if (audio_diag_enabled() && !b->is_primary) {
+                    uint64_t t = g.now_ns();
+                    uint64_t prev = g.diag_last_log_ns.load(std::memory_order_relaxed);
+                    if (t - prev >= 2000000000ULL &&
+                        g.diag_last_log_ns.compare_exchange_strong(prev, t, std::memory_order_relaxed)) {
+                        uint64_t cbs = g.diag_cb_count.exchange(0, std::memory_order_relaxed);
+                        uint64_t frms = g.diag_frames.exchange(0, std::memory_order_relaxed);
+                        uint64_t nans = g.diag_nans.exchange(0, std::memory_order_relaxed);
+                        uint64_t clips = g.diag_clips.exchange(0, std::memory_order_relaxed);
+                        uint32_t peak = g.diag_peak_x1000.exchange(0, std::memory_order_relaxed);
+                        std::fprintf(stderr,
+                                     "[AUDIO_DIAG] 2s: cbs=%llu frames=%llu cb_sz=%u peak=%.3f clips=%llu nans=%llu pb=%u wb=%u/%u\n",
+                                     static_cast<unsigned long long>(cbs),
+                                     static_cast<unsigned long long>(frms),
+                                     g.last_cb_frames.load(std::memory_order_relaxed),
+                                     static_cast<double>(peak) * 0.001,
+                                     static_cast<unsigned long long>(clips),
+                                     static_cast<unsigned long long>(nans),
+                                     pb, wb, b->buffer_bytes);
+                    }
+                }
             }
             if (pplay)  mem_w32(pplay, pb);
             if (pwrite) mem_w32(pwrite, wb);
@@ -698,7 +858,107 @@ void build_dsound_vtables() {
     });
 }
 
+BpFunc g_orig_stream_play_0082E940 = nullptr;
+
+void hook_stream_play_0082E940(X86Context* ctx) {
+    uint32_t cmd = stack_arg(ctx, 0);
+    uint32_t mod = (cmd >= 0x10000u && cmd < 0xF0000000u) ? mem_r32(cmd + 4u) : 0u;
+    uint32_t slot_hdr = 0u;
+    uint32_t slot_ext = 0u;
+    bool was_idle = false;
+    float prev_168 = 0.0f;
+    float play_token = 0.0f;
+    std::string stream_path;
+    const bool diag = audio_diag_enabled();
+
+    if (mod >= 0x10000u && mod < 0xF0000000u) {
+        uint32_t slot_idx = mem_r8(mod + 0x17Fu);
+        uint32_t hdr_off  = mem_r16(mod + 0x17Cu);
+        uint32_t ext_base = mem_r32(mod + 0x58u);
+        slot_hdr = mod + hdr_off + (slot_idx << 5);
+        slot_ext = ext_base ? (ext_base + slot_idx * 0x88u) : 0u;
+        was_idle = (mem_r8(slot_hdr + 0x1Eu) == 0u);
+        prev_168 = mem_rf32(mod + 0x168u);
+        play_token = mem_rf32(cmd + 0x38u);
+        if (was_idle) {
+            stream_path = read_guest_cstr(cmd + 0x50u, 260u);
+        }
+    }
+
+    g_orig_stream_play_0082E940(ctx);
+
+    if (was_idle && mod && slot_hdr && slot_ext) {
+        uint8_t post_state = mem_r8(slot_hdr + 0x1Eu);
+        uint8_t mode = mem_r8(slot_ext + 0x79u);
+        uint8_t notify = mem_r8(slot_ext + 0x7Bu);
+        if (diag) {
+            std::fprintf(stderr,
+                         "[AUDIO_DIAG] StreamPlay('%s') token=%.0f mode=%u notify=%u post_state=%u stream_ptr=0x%08X\n",
+                         stream_path.c_str(), play_token, mode, notify, post_state, mem_r32(slot_ext + 0x20u));
+        }
+        // In Burnout Paradise PC retail data, SndPlayer1_CgsStreamMod::Play (0x0082E940) writes
+        // mod+0x168 = play_token BEFORE calling CgsStreamMgr::OpenStream. When OpenStream fails
+        // (e.g. NEVER_HEARD_OF_IT.SNS, which is referenced by EA Trax in BURNOUTGLOBALDATA.BIN
+        // but missing from PC retail SOUND\STREAMS\, or any other missing .SNS stream), L_0082EA5C
+        // resets slot_hdr+0x1E = 0 and returns while leaving mod+0x168 == play_token and
+        // mod+0x28 < play_token. Because func_0082E650 cmd_id=2 (IsFinished(token), polled every
+        // frame by CgsStreamVoice::Update at 0x00828A60) checks `token <= mod+0x168`, it returns
+        // 0.0f ("still playing") forever — leaving B5AudioMusicManager stuck in silent PLAYING
+        // until an unrelated state change explicitly stops the music voice.
+        //
+        // Restoring mod+0x168 to its pre-call value (guaranteed < play_token) while leaving
+        // mod+0x164 == play_token matches the engine's intended IsFinished contract: cmd_id=2
+        // sees the Play command ran (mod+0x164 >= token) and did not start (token > mod+0x168),
+        // returning 1.0f as soon as no active slot remains so EA Trax immediately advances.
+        if (post_state == 0u) {
+            float restored_168 = (prev_168 < play_token) ? prev_168 : 0.0f;
+            mem_wf32(mod + 0x168u, restored_168);
+
+            // If no other slot on this module is active, zero remaining time immediately so
+            // IsFinished(play_token) returns 1.0f even before the next SndPlayer1 tick.
+            uint32_t num_slots = mem_r8(mod + 0x182u);
+            uint32_t hdr_base = mod + mem_r16(mod + 0x17Cu);
+            bool any_active = false;
+            for (uint32_t s = 0; s < num_slots && s < 16u; ++s) {
+                uint8_t st = mem_r8(hdr_base + (s << 5) + 0x1Eu);
+                if (st != 0u && st != 4u) { any_active = true; break; }
+            }
+            if (!any_active) {
+                mem_wf64(mod + 0x30u, 0.0);
+                mem_wf64(mod + 0x38u, 0.0);
+            }
+
+            // Also mirror func_0082F1D0 (L_0082F25C) for callers that request RWAC voice-finish notify.
+            if (notify == 1u) {
+                uint32_t voice = mem_r32(mod + 0x08u);
+                if (voice >= 0x10000u && voice < 0xF0000000u && mem_r8(voice + 0x47u) == 0u) {
+                    mem_wf32(voice + 0x30u, mem_rf32(voice + 0x28u));
+                    mem_w8(voice + 0x47u, 1u);
+                    uint32_t rwac = mem_r32(voice + 0x10u);
+                    if (rwac >= 0x10000u && rwac < 0xF0000000u) {
+                        uint32_t idx = mem_r32(rwac + 0x10A8u);
+                        if (idx < 1024u) {
+                            mem_w32(rwac + idx * 4u + 0xA8u, voice);
+                            mem_w32(rwac + 0x10A8u, idx + 1u);
+                        }
+                    }
+                }
+            }
+            std::fprintf(stderr,
+                         "[AUDIO] Stream open failed for '%s' — marked token %.0f finished (notify=%u) so playlist advances cleanly\n",
+                         stream_path.c_str(), play_token, notify);
+        }
+    }
+}
+
 }  // namespace
+
+void install_audio_hooks() {
+    g_orig_stream_play_0082E940 = Dispatch::instance().override_text_func(0x0082E940u, hook_stream_play_0082E940);
+    if (!g_orig_stream_play_0082E940) {
+        std::fprintf(stderr, "[WARN] Failed to hook SndPlayer1_CgsStreamMod::Play (0x0082E940)\n");
+    }
+}
 
 void prewarm_audio() {
     std::thread([]() {
